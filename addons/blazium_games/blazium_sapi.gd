@@ -14,6 +14,9 @@ const MAX_BODY_BYTES := 64 * 1024
 
 ## Release channel sent as X-Blazium-Channel. Empty uses blazium/sapi/channel, then stable.
 var channel := ""
+## Build sent as X-Build-Id, so events a script records can be filtered by build. Empty uses
+## blazium/game/build_id; with neither, no header is sent.
+var build_id := ""
 ## Tries after a 429 or 503 before call_failed is emitted.
 var max_retries := 3
 ## Seconds per request.
@@ -85,6 +88,12 @@ func _channel() -> String:
 		ch = str(ProjectSettings.get_setting("blazium/sapi/channel", "stable")).strip_edges().to_lower()
 	return "stable" if ch == "" else ch
 
+func _build() -> String:
+	var b := build_id.strip_edges()
+	if b == "":
+		b = str(ProjectSettings.get_setting("blazium/game/build_id", "")).strip_edges()
+	return b if b.length() <= 64 and b.find("\n") == -1 and b.find("\r") == -1 else ""
+
 static func _valid_logic(logic: String) -> bool:
 	if logic.length() < 1 or logic.length() > 64:
 		return false
@@ -131,6 +140,9 @@ func invoke(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void
 			return
 	var headers := PackedStringArray(["Content-Type: application/json", "Accept: application/json"])
 	headers.append("X-Blazium-Channel: " + str(opts.get("channel", _channel())))
+	var build := _build()
+	if build != "":
+		headers.append("X-Build-Id: " + build)
 	if method != "GET":
 		var key := str(opts.get("idempotency_key", ""))
 		headers.append("Idempotency-Key: " + (key if key != "" else _new_key()))

@@ -10,6 +10,20 @@ signal seated(peers: Array)
 signal peer_joined(peer_id: String)
 signal peer_left(peer_id: String)
 signal lobby_failed(message: String)
+## The reply to list_lobbies or subscribe_lobbies: rows of {id, name, max_players, current_players,
+## lobby_state, tags, has_password}.
+signal lobby_list_received(lobbies: Array)
+## Something the lobby script sent with lobby:broadcast(event, payload).
+signal lobby_event(event: String, payload: Dictionary)
+## The lobby moved between "in_lobby" and "in_game".
+signal lobby_state_changed(state: String)
+signal chat_received(sender: String, message: String, meta: Dictionary)
+## What the script's on_action returned for send_action.
+signal action_replied(action_id: String, result: Dictionary)
+## The script or the server refused send_action.
+signal action_refused(action_id: String, code: String, message: String)
+signal lobby_data_received(data: Dictionary)
+signal lobby_left
 
 const LOBBY_URL := "wss://lobby.blazium.online/"
 const API := "https://api.blazium.online/api/v1"
@@ -61,6 +75,13 @@ var _game_uid := ""
 var _inflight_id := ""
 var _inflight_op := ""
 var _announced_join := ""
+## The lobby this socket sits in, from the create or join reply.
+var _lobby_id := ""
+var _peer_id := ""
+## The server answered the auth op.
+var _auth_ok := false
+## Requests waiting for a reply, by request id: {"op", "action_id"}.
+var _pending := {}
 ## BlaziumGames.session_epoch when the current admit was asked for. An admit reply, socket or ticket
 ## from an older epoch belongs to an account that is no longer signed in.
 var _epoch := -1
@@ -106,6 +127,69 @@ func join_lobby(jwt: String, lobby_id: String, options: Dictionary = {}) -> void
 	_queue_after_auth("join_lobby", payload)
 	_ask_service(jwt, "/private/lobbies/" + game_uid.uri_encode() + "/join", {"game_uid": game_uid, "lobby_id": lobby_id})
 
+## Asks for the open lobbies of this game; lobby_list_received answers. With the socket closed, jwt (the
+## login, or a "lobby" token from BlaziumGames.request_scoped_token) opens it first.
+func list_lobbies(jwt: String = "") -> void:
+	_listing("list_lobbies", jwt)
+
+## Like list_lobbies, and the server keeps sending the list while it changes.
+func subscribe_lobbies(jwt: String = "") -> void:
+	_listing("subscribe_lobbies", jwt)
+
+func _listing(op: String, jwt: String) -> void:
+	if is_open():
+		_send(op, {})
+		return
+	if jwt == "":
+		lobby_failed.emit("Sign in before listing lobbies")
+		return
+	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
+	if not _valid_uid(game_uid):
+		lobby_failed.emit("blazium/game/game_uid must be the project UUID")
+		return
+	_queue_after_auth(op, {})
+	_ask_service(jwt, "/private/lobbies/" + game_uid.uri_encode() + "/join", {"game_uid": game_uid})
+
+## Sends op "game_action" to the lobby script. Actions run once the lobby is "in_game", except
+## "start_game". The reply comes back as action_replied or action_refused. Returns the request id.
+func send_action(action_id: String, params: Dictionary = {}) -> String:
+	if _lobby_id == "" or not is_open():
+		action_refused.emit(action_id, "NO_LOBBY", "Join a lobby first")
+		return ""
+	return _send("game_action", {"action_id": action_id, "params": params}, _lobby_id, action_id)
+
+## The host starts the match. The script decides what that means; it usually calls lobby:set_state("in_game").
+func start_game(params: Dictionary = {}) -> String:
+	return send_action("start_game", params)
+
+## Says something to everyone in the lobby. The script may filter it with _can_peer_chat.
+func send_chat(message: String, meta: Dictionary = {}) -> void:
+	if _lobby_id == "" or not is_open():
+		lobby_failed.emit("Join a lobby first")
+		return
+	var payload := {"message": message.substr(0, 256)}
+	if not meta.is_empty():
+		payload["meta"] = meta
+	_send("chat_lobby", payload, _lobby_id)
+
+## Reads this lobby's public_data, private_data or tags; lobby_data_received answers.
+func get_lobby_data(keys: Array = ["public_data", "tags"]) -> void:
+	if _lobby_id == "" or not is_open():
+		lobby_failed.emit("Join a lobby first")
+		return
+	_send("get_data", {"scope": "lobby", "lobby_id": _lobby_id, "keys": keys})
+
+func current_lobby_id() -> String:
+	return _lobby_id
+
+## This player's id on the lobby server, the peer_id the script and the other players see.
+func my_peer_id() -> String:
+	return _peer_id
+
+## True once the lobby server accepted this socket.
+func is_open() -> bool:
+	return _socket != null and _auth_ok and _socket.get_ready_state() == WebSocketPeer.STATE_OPEN
+
 var _queued_op := ""
 var _queued_payload := {}
 
@@ -121,6 +205,8 @@ func _connect(jwt: String) -> void:
 	_jwt = jwt
 	_game_uid = game_uid
 	_authed = false
+	_auth_ok = false
+	_pending.clear()
 	if _socket != null:
 		_socket.close()
 		_socket = null
@@ -140,6 +226,9 @@ func _process(_delta: float) -> void:
 	if _socket.get_ready_state() == WebSocketPeer.STATE_CLOSED:
 		_socket = null
 		_authed = false
+		_auth_ok = false
+		_lobby_id = ""
+		_pending.clear()
 		_inflight_id = ""
 		_inflight_op = ""
 		lobby_failed.emit("Connection lost")
@@ -242,6 +331,20 @@ func _on_message(message: Dictionary) -> void:
 		return
 	if payload.has("ice_enabled"):
 		_note_ice(payload)
+	if op == "authorized":
+		_auth_ok = true
+		_peer_id = str(payload.get("user_id", _peer_id))
+		return
+	var reply_id := str(message.get("id", ""))
+	if message.has("ok") and reply_id != "" and _pending.has(reply_id):
+		var asked: Dictionary = _pending[reply_id]
+		_pending.erase(reply_id)
+		if _route_reply(asked, message, payload):
+			return
+	if message.has("ok") and message.get("ok") == true and reply_id.begins_with("chat_notif_"):
+		var raw_meta = payload.get("meta", {})
+		chat_received.emit(str(payload.get("sender", "")), str(payload.get("message", "")), raw_meta if typeof(raw_meta) == TYPE_DICTIONARY else {})
+		return
 	if op == "lobby_loading" or str(payload.get("state", "")) == "lobby_loading":
 		lobby_loading.emit()
 		return
@@ -251,19 +354,25 @@ func _on_message(message: Dictionary) -> void:
 	if op == "peer_left":
 		peer_left.emit(str(payload.get("peer_id", "")))
 		return
+	if op == "state_changed":
+		lobby_state_changed.emit(str(payload.get("state", "")))
+		return
 	if message.has("ok") and message.get("ok") == true:
+		if str(payload.get("op", "")) == "authorized":
+			_auth_ok = true
+			_peer_id = str(payload.get("user_id", _peer_id))
 		if _queued_op != "":
 			var op_name := _queued_op
 			var body: Dictionary = _queued_payload
 			_queued_op = ""
 			_send(op_name, body)
 			return
-		var reply_id := str(message.get("id", ""))
 		if reply_id != "" and reply_id == _inflight_id and _inflight_op == "join_lobby":
 			_inflight_id = ""
 			_inflight_op = ""
 			var joined_id := str(payload.get("lobby_id", _pending_join))
 			_announced_join = joined_id
+			_lobby_id = joined_id
 			lobby_joined.emit(joined_id)
 			seated.emit(_peers(payload))
 			return
@@ -271,6 +380,7 @@ func _on_message(message: Dictionary) -> void:
 			_inflight_id = ""
 			_inflight_op = ""
 			if payload.has("lobby_id"):
+				_lobby_id = str(payload["lobby_id"])
 				lobby_created.emit(str(payload["lobby_id"]))
 			seated.emit(_peers(payload))
 			return
@@ -278,34 +388,72 @@ func _on_message(message: Dictionary) -> void:
 			seated.emit(_peers(payload))
 	elif op == "joined_lobby":
 		var joined_id := str(payload.get("lobby_id", ""))
+		if joined_id != "":
+			_lobby_id = joined_id
 		if joined_id != _announced_join:
 			_announced_join = joined_id
 			lobby_joined.emit(joined_id)
 		seated.emit(_peers(payload))
 	elif op == "seated" or op == "lobby_created" or payload.has("peers"):
 		if op == "lobby_created" and payload.has("lobby_id"):
+			_lobby_id = str(payload["lobby_id"])
 			lobby_created.emit(str(payload["lobby_id"]))
 		seated.emit(_peers(payload))
 	elif message.has("ok") and message.get("ok") == false:
-		var raw_err = message.get("err", {})
-		var err: Dictionary = raw_err if typeof(raw_err) == TYPE_DICTIONARY else {}
-		var reason := str(err.get("msg", err.get("message", "")))
-		if reason == "":
-			reason = "Lobby request failed"
-		lobby_failed.emit(reason)
+		lobby_failed.emit(_reply_error(message)[1])
+	elif op != "" and not message.has("ok"):
+		lobby_event.emit(op, payload)
+
+## Hands a reply to the signal for the request that asked for it. false lets _on_message handle it.
+func _route_reply(asked: Dictionary, message: Dictionary, payload: Dictionary) -> bool:
+	var ok: bool = message.get("ok") == true
+	match str(asked.get("op", "")):
+		"list_lobbies", "subscribe_lobbies":
+			if ok:
+				var rows = payload.get("lobbies", [])
+				lobby_list_received.emit(rows if typeof(rows) == TYPE_ARRAY else [])
+				return true
+		"game_action":
+			var action := str(asked.get("action_id", ""))
+			if ok:
+				action_replied.emit(action, payload)
+			else:
+				var err := _reply_error(message)
+				action_refused.emit(action, err[0], err[1])
+			return true
+		"get_data":
+			if ok:
+				lobby_data_received.emit(payload)
+				return true
+	return false
+
+## [code, message] of a refused reply.
+func _reply_error(message: Dictionary) -> Array:
+	var raw_err = message.get("err", {})
+	var err: Dictionary = raw_err if typeof(raw_err) == TYPE_DICTIONARY else {}
+	var reason := str(err.get("msg", err.get("message", "")))
+	if reason == "":
+		reason = "Lobby request failed"
+	return [str(err.get("code", "")), reason]
 
 func leave_lobby() -> void:
+	var was_in := _lobby_id != ""
 	if _socket != null and _socket.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		_send("leave_lobby", {})
 		if _socket != null:
 			_socket.close()
 	_socket = null
 	_authed = false
+	_auth_ok = false
 	_queued_op = ""
 	_queued_payload = {}
 	_inflight_id = ""
 	_inflight_op = ""
 	_announced_join = ""
+	_lobby_id = ""
+	_pending.clear()
+	if was_in:
+		lobby_left.emit()
 
 ## Closes the socket and drops the admit ticket and login. BlaziumGames calls it on sign-out, on a new
 ## sign-in and on a restore, so the next player cannot act in this lobby as the previous one.
@@ -316,12 +464,16 @@ func forget_session() -> void:
 	_jwt = ""
 	_ticket = ""
 	_authed = false
+	_auth_ok = false
 	_pending_join = ""
 	_queued_op = ""
 	_queued_payload = {}
 	_inflight_id = ""
 	_inflight_op = ""
 	_announced_join = ""
+	_lobby_id = ""
+	_peer_id = ""
+	_pending.clear()
 
 func _holds_session() -> bool:
 	return _socket != null or _ticket != "" or _jwt != "" or _queued_op != ""
@@ -330,27 +482,38 @@ func _peers(payload: Dictionary) -> Array:
 	var peers = payload.get("peers", [])
 	return peers if typeof(peers) == TYPE_ARRAY else []
 
-func _send(op: String, payload: Dictionary) -> void:
+## Sends one request and returns its id. lobby names the lobby for the action and chat layers.
+func _send(op: String, payload: Dictionary, lobby: String = "", action_id: String = "") -> String:
 	if _socket == null:
-		return
+		return ""
 	if _epoch != BlaziumGames.session_epoch:
 		forget_session()
-		return
+		return ""
 	var request_id := str(_next_id)
+	var layer := "data"
+	if op == "game_action":
+		layer = "action"
+	elif op == "chat_lobby":
+		layer = "chat"
 	var envelope := {
 		"v": 1,
 		"id": request_id,
 		"ts": Time.get_unix_time_from_system() * 1000,
-		"layer": "data",
+		"layer": layer,
 		"op": op,
-		"lobby": "",
+		"lobby": lobby,
 		"payload": payload,
 	}
 	_next_id += 1
 	if op == "create_lobby" or op == "join_lobby":
 		_inflight_id = request_id
 		_inflight_op = op
+	elif op != "auth" and op != "leave_lobby":
+		_pending[request_id] = {"op": op, "action_id": action_id}
+		if _pending.size() > 64:
+			_pending.erase(_pending.keys()[0])
 	_socket.send_text(JSON.stringify(envelope))
+	return request_id
 
 func _valid_uid(uid: String) -> bool:
 	var re := RegEx.new()

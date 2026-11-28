@@ -29,7 +29,10 @@ signal patch_notices_ready(body: Dictionary)
 signal patch_notices_failed(message: String)
 signal item_completed(body: Dictionary)
 signal item_failed(message: String)
+signal events_flushed(count: int)
 
+const DEVICE_FILE := "user://blazium_device.cfg"
+const MAX_QUEUED_EVENTS := 500
 const LOGIN_URL := "wss://login.blazium.online/api/v1/connect"
 const API := "https://api.blazium.online/api/v1"
 
@@ -93,6 +96,12 @@ var _reporting := true
 var login_timeout := 120.0
 var _login_elapsed := 0.0
 var _session_expired_sent := false
+## Seconds between automatic sends of queue_event. 0 sends only on flush_events or a full queue.
+var event_flush_seconds := 30.0
+var _event_queue: Array = []
+var _event_flushing := false
+var _event_flush_accum := 0.0
+var _device_uid := ""
 
 ## Changes whenever the signed-in account may change (sign-out, a new sign-in, a restore). It is shared
 ## by every node in the process: lobby and ICE nodes record it when they are admitted and drop the
@@ -109,6 +118,7 @@ func _ready() -> void:
 func _end_account_session() -> void:
 	session_epoch += 1
 	forget_scoped_tokens()
+	_event_queue.clear()
 	var tree := get_tree()
 	if tree == null:
 		return
@@ -156,6 +166,7 @@ func cancel_login() -> void:
 func _process(delta: float) -> void:
 	_tick_playtime(delta)
 	_tick_refresh(delta)
+	_tick_events(delta)
 	if _socket == null:
 		return
 	_socket.poll()
@@ -203,8 +214,8 @@ func _on_message(message: Dictionary) -> void:
 		if token == "":
 			login_failed.emit("Login response had no token")
 			return
-	_new_login_session()
-	_end_account_session()
+		_new_login_session()
+		_end_account_session()
 		jwt = token
 		_reporting = true
 		_play_accum = 0.0
@@ -827,15 +838,101 @@ func unlock_achievement(slug: String) -> void:
 func set_stat(slug: String, value: int) -> void:
 	_progress({"game_id": game_uid, "kind": "stat", "slug": slug, "value": value})
 
-func record_event(event_name: String) -> void:
-	_progress({"game_id": game_uid, "kind": "event", "event": event_name})
+## Records one custom event for the signed-in player. The event must be registered for the game
+## (set_funnels) with the client writer. fields is at most 4 KiB of JSON.
+func record_event(event_name: String, fields: Dictionary = {}, build_id: String = "") -> void:
+	var body := {"game_id": game_uid, "kind": "event", "event": event_name, "device_uid": device_uid()}
+	if not fields.is_empty():
+		body["fields"] = fields
+	if build_id != "":
+		body["build_id"] = build_id
+	_progress(body)
 
-## Sends one named launch event. A crash is not part of a launch.
-func record_standard_events(build_id: String, device_uid: String = "plugin", event_name: String = "session_start") -> void:
-	if not _valid_uid(game_uid) or build_id == "" or event_name == "" or event_name == "crash":
-		progress_failed.emit("Name the launch event. A crash is not a launch event")
+## Keeps a custom event to send with others in one request. The queue is sent by flush_events, once it
+## holds 20 events, or every event_flush_seconds while a player is signed in.
+func queue_event(event_name: String, fields: Dictionary = {}, build_id: String = "") -> void:
+	var ev := {"event": event_name, "device_uid": device_uid()}
+	if not fields.is_empty():
+		ev["fields"] = fields
+	if build_id != "":
+		ev["build_id"] = build_id
+	_event_queue.append(ev)
+	if _event_queue.size() > MAX_QUEUED_EVENTS:
+		_event_queue = _event_queue.slice(_event_queue.size() - MAX_QUEUED_EVENTS)
+	if _event_queue.size() >= 20:
+		flush_events()
+
+## Sends the queued custom events as one batch. A batch the service refuses is dropped; one that could
+## not be sent stays queued for the next flush.
+func flush_events() -> void:
+	if _event_queue.is_empty() or _event_flushing or jwt == "" or not _valid_uid(game_uid):
 		return
-	var events: Array = [{"event": event_name, "device_uid": device_uid}]
+	var batch: Array = _event_queue.slice(0, 100)
+	_event_queue = _event_queue.slice(batch.size())
+	var request_id := "%s-%d-%d" % [device_uid(), Time.get_unix_time_from_system(), randi()]
+	_event_flushing = true
+	var http := HTTPRequest.new()
+	add_child(http)
+	http.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
+		_event_flushing = false
+		_note_http(code)
+		var parsed := _data(raw)
+		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
+			_event_queue = batch + _event_queue
+			progress_failed.emit(_error_text(parsed, "Events could not be sent"))
+		elif code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
+			progress_failed.emit(_error_text(parsed, "Events were refused"))
+		else:
+			events_flushed.emit(batch.size())
+		http.queue_free()
+	)
+	var err := http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"game_id": game_uid, "kind": "events", "events": batch, "request_id": request_id}))
+	if err != OK:
+		_event_flushing = false
+		_event_queue = batch + _event_queue
+		http.queue_free()
+
+func _tick_events(delta: float) -> void:
+	if _event_queue.is_empty() or event_flush_seconds <= 0.0:
+		_event_flush_accum = 0.0
+		return
+	_event_flush_accum += delta
+	if _event_flush_accum >= event_flush_seconds:
+		_event_flush_accum = 0.0
+		flush_events()
+
+## A random id for this install, kept in user://, so analytics count devices without knowing who plays.
+func device_uid() -> String:
+	if _device_uid != "":
+		return _device_uid
+	var cfg := ConfigFile.new()
+	if cfg.load(DEVICE_FILE) == OK:
+		_device_uid = str(cfg.get_value("device", "uid", ""))
+	if _device_uid.length() != 32:
+		var crypto := Crypto.new()
+		_device_uid = crypto.generate_random_bytes(16).hex_encode()
+		cfg.set_value("device", "uid", _device_uid)
+		cfg.save(DEVICE_FILE)
+	return _device_uid
+
+## Sends one named launch event. A crash is not part of a launch. The device is always device_uid();
+## the second argument is kept so older calls still work.
+func record_standard_events(build_id: String, _device: String = "", event_name: String = "session_start") -> void:
+	record_standard_batch(build_id, [event_name])
+
+## Sends up to 100 standard launch events (session_start, boot_ok, first_input, session_end, quit) in one
+## request. anonymous marks a player who is not signed in. A crash goes through the crash reporter.
+func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
+	if not _valid_uid(game_uid) or build_id == "" or event_names.is_empty() or event_names.size() > 100:
+		progress_failed.emit("Send 1 to 100 launch events with the build id")
+		return
+	var events: Array = []
+	for name in event_names:
+		var event_name := str(name)
+		if event_name == "" or event_name == "crash":
+			progress_failed.emit("Name the launch event. A crash is not a launch event")
+			return
+		events.append({"event": event_name, "device_uid": device_uid(), "anonymous": anonymous or jwt == ""})
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
@@ -843,7 +940,7 @@ func record_standard_events(build_id: String, device_uid: String = "plugin", eve
 		if code < 200 or code >= 300:
 			progress_failed.emit(_error_text(_data(raw), "Launch events were refused"))
 		else:
-			progress_recorded.emit({"standard": true, "count": 1, "event": event_name})
+			progress_recorded.emit({"standard": true, "count": events.size(), "event": str(event_names[0])})
 		http.queue_free()
 	)
 	http.request(_api() + "/public/events", ["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + build_id], HTTPClient.METHOD_POST, JSON.stringify({"events": events}))
@@ -954,8 +1051,13 @@ func _part(body: PackedByteArray, boundary: String, name: String, value: String)
 ## (create, join and read a lobby) or "server" (proof of who the player is, handed to the game's own
 ## server, which checks it once with its server key). A game never mints a token: it asks, and the service signs one
 ## for the signed-in player. The reply is {"ok": true, "token", "audience", "game_uid", "expires_at",
-## "expires_in"} or {"ok": false, "code", "error"}. Use it with await. A token is cached until a
+## "expires_in", "guest"} or {"ok": false, "code", "error"}. Use it with await. A token is cached until a
 ## minute before it expires. Treat it as a secret: do not log it or save it.
+##
+## In the browser, a signed-out visitor of a free game with anonymous play on gets a guest Scripted API
+## token: "guest" is true and "user_id" is the guest id, which lasts for this play session only.
+## Guest calls reach logic marked auth = "guest" or "anonymous"; boards, achievements and stats stay
+## with signed-in players.
 ##
 ## A native game asks games_service with its login. A browser game has no login: it asks the play
 ## origin that served it (POST /blazium/token), which proves the play session with its own cookie.
@@ -1020,7 +1122,10 @@ func request_scoped_token(audience: String) -> Dictionary:
 		"game_uid": str(parsed.get("game_uid", game_uid)),
 		"expires_at": str(parsed.get("expires_at", "")),
 		"expires_in": seconds,
+		"guest": bool(parsed.get("guest", false)),
 	}
+	if reply["guest"]:
+		reply["user_id"] = str(parsed.get("user_id", ""))
 	var margin := 60 if seconds > 120 else int(seconds / 2.0)
 	_scoped_tokens[want] = {"reply": reply, "until": Time.get_ticks_msec() + maxi(0, seconds - margin) * 1000}
 	return reply.duplicate()
