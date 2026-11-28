@@ -96,4 +96,33 @@ assert start.index("_socket.close()") < start.index("WebSocketPeer.new()")
 cancel = games.split("func cancel_login", 1)[1].split("\nfunc ", 1)[0]
 assert "_socket.close()" in cancel
 assert games.count("_note_http(code)") >= games.count("request_completed.connect")
+
+# Lobby script API: listing, actions, chat, data and pushes each have their own signal.
+for name in ("lobby_list_received", "lobby_event", "lobby_state_changed", "chat_received", "action_replied", "action_refused", "lobby_data_received", "lobby_left"):
+    assert f"signal {name}" in lobby, name
+for name in ("list_lobbies", "subscribe_lobbies", "send_action", "start_game", "send_chat", "get_lobby_data", "current_lobby_id", "my_peer_id", "is_open"):
+    assert f"func {name}(" in lobby, name
+send = lobby.split("func _send(", 1)[1].split("\nfunc ", 1)[0]
+assert '"action"' in send and '"chat"' in send
+assert '"lobby": lobby' in send
+handler = lobby.split("func _on_message", 1)[1].split("\nfunc ", 1)[0]
+assert handler.index("_pending.has(reply_id)") < handler.index("_queued_op != \"\"")
+assert 'op == "authorized"' in handler
+assert 'op == "state_changed"' in handler
+assert 'begins_with("chat_notif_")' in handler
+assert "lobby_event.emit(op, payload)" in handler
+assert "_auth_ok" in lobby.split("func is_open", 1)[1].split("\nfunc ", 1)[0]
+
+# Analytics: custom events carry fields, build and device, and can be batched.
+assert "func record_event(event_name: String, fields: Dictionary = {}, build_id: String = \"\")" in games
+assert "func queue_event(" in games and "func flush_events(" in games
+assert '"kind": "events"' in games and '"request_id": request_id' in games
+assert "func device_uid(" in games and "user://blazium_device.cfg" in games
+assert "func record_standard_batch(" in games
+assert '"anonymous": anonymous or jwt == ""' in games
+
+# The login branch is one block: a mis-indented line there breaks the whole addon.
+login = games.split('elif action == "jwt" or action == "login_success":', 1)[1].split("\telif ", 1)[0]
+for line in login.splitlines()[1:]:
+    assert line == "" or line.startswith("\t\t"), repr(line)
 print("lobby contract ok")

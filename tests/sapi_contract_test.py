@@ -72,4 +72,10 @@ note = games.split("func _note_http", 1)[1].split("func _data", 1)[0]
 assert "forget_scoped_tokens()" in note
 # A multipart body is bytes, so it goes through request_raw (request() takes a String and fails to parse).
 assert 'http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs"' in games
+# A browser guest token says so, and SAPI calls name their build for analytics.
+token = games.split("func request_scoped_token", 1)[1].split("func forget_scoped_tokens", 1)[0]
+assert '"guest": bool(parsed.get("guest", false))' in token
+assert 'reply["user_id"]' in token
+assert '"X-Build-Id: " + build' in sapi
+assert "blazium/game/build_id" in sapi
 print("sapi contract ok")
