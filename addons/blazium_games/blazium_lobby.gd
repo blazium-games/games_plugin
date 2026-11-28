@@ -162,6 +162,17 @@ func send_action(action_id: String, params: Dictionary = {}) -> String:
 func start_game(params: Dictionary = {}) -> String:
 	return send_action("start_game", params)
 
+## Marks this player ready or not. Sent as the action "ready" with {"ready": bool}; the lobby script
+## decides what ready means. Actions only run once the lobby is "in_game", so a room that wants a ready
+## step before the match sets that state when it is created and keeps its own phase.
+func set_ready(ready: bool) -> String:
+	return send_action("ready", {"ready": ready})
+
+## Asks the script to remove a player (action "kick" with {"peer_id"}); the script checks that the
+## caller is the host and calls lobby:kick.
+func kick(peer_id: String) -> String:
+	return send_action("kick", {"peer_id": peer_id})
+
 ## Says something to everyone in the lobby. The script may filter it with _can_peer_chat.
 func send_chat(message: String, meta: Dictionary = {}) -> void:
 	if _lobby_id == "" or not is_open():

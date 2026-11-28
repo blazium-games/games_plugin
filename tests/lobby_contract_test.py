@@ -100,7 +100,7 @@ assert games.count("_note_http(code)") >= games.count("request_completed.connect
 # Lobby script API: listing, actions, chat, data and pushes each have their own signal.
 for name in ("lobby_list_received", "lobby_event", "lobby_state_changed", "chat_received", "action_replied", "action_refused", "lobby_data_received", "lobby_left"):
     assert f"signal {name}" in lobby, name
-for name in ("list_lobbies", "subscribe_lobbies", "send_action", "start_game", "send_chat", "get_lobby_data", "current_lobby_id", "my_peer_id", "is_open"):
+for name in ("list_lobbies", "subscribe_lobbies", "send_action", "start_game", "send_chat", "get_lobby_data", "current_lobby_id", "my_peer_id", "is_open", "set_ready", "kick"):
     assert f"func {name}(" in lobby, name
 send = lobby.split("func _send(", 1)[1].split("\nfunc ", 1)[0]
 assert '"action"' in send and '"chat"' in send
@@ -126,3 +126,4 @@ login = games.split('elif action == "jwt" or action == "login_success":', 1)[1].
 for line in login.splitlines()[1:]:
     assert line == "" or line.startswith("\t\t"), repr(line)
 print("lobby contract ok")
+
