@@ -147,8 +147,13 @@ func invoke(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void
 		var key := str(opts.get("idempotency_key", ""))
 		headers.append("Idempotency-Key: " + (key if key != "" else _new_key()))
 	# The token is added per attempt in _send, so a retry gets a fresh one and keeps the other headers.
-	var req := {"logic": logic, "url": url, "headers": headers, "verb": verbs[method], "body": body, "anonymous": bool(opts.get("anonymous", false)), "scoped": false, "refreshed": false}
+	var req := {"logic": logic, "url": url, "headers": headers, "verb": verbs[method], "body": body, "anonymous": bool(opts.get("anonymous", false)), "scoped": false, "refreshed": false, "epoch": BlaziumGames.session_epoch}
 	_send(req, 0)
+
+## A signed-in call belongs to the account that was signed in when it was made. Once that account
+## session ends, the call is not sent again (retry or new token) and its reply is dropped.
+static func _same_session(req: Dictionary) -> bool:
+	return bool(req["anonymous"]) or int(req.get("epoch", -1)) == BlaziumGames.session_epoch
 
 ## Same as invoke. Kept for projects written against the first release.
 func call_logic(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void:
@@ -161,11 +166,15 @@ func _send(req: Dictionary, attempt: int) -> void:
 		var token := await _bearer(req)
 		if token != "":
 			headers.append("Authorization: Bearer " + token)
+	if not _same_session(req):
+		return
 	var http := HTTPRequest.new()
 	http.timeout = timeout
 	add_child(http)
 	http.request_completed.connect(func(result: int, code: int, reply_headers: PackedStringArray, raw: PackedByteArray) -> void:
 		http.queue_free()
+		if not _same_session(req):
+			return
 		var request_id := _header(reply_headers, "x-request-id")
 		if result != HTTPRequest.RESULT_SUCCESS:
 			if attempt < max_retries:
@@ -203,6 +212,8 @@ func _send(req: Dictionary, attempt: int) -> void:
 func _retry(req: Dictionary, attempt: int, retry_after: float) -> void:
 	var wait := retry_after if retry_after > 0.0 else 0.5 * pow(2.0, attempt)
 	await get_tree().create_timer(minf(wait, 8.0)).timeout
+	if not _same_session(req):
+		return
 	_send(req, attempt + 1)
 
 static func _header(headers: PackedStringArray, name: String) -> String:
