@@ -1,0 +1,7 @@
+; Minimal project so the headless presence test can load the addon.
+config_version=5
+
+[application]
+
+config/name="games_plugin tests"
+config/features=PackedStringArray("4.5")
