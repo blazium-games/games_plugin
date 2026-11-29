@@ -1,7 +1,10 @@
-; Minimal project so the headless presence test can load the addon.
+; Engine configuration file.
+; Test harness so headless Godot can load the addon scripts. Not used by games.
+
 config_version=5
 
 [application]
 
-config/name="games_plugin tests"
-config/features=PackedStringArray("4.5")
+config/name="games_plugin_tests"
+config/features=PackedStringArray("4.7")
+run/main_loop_type="SceneTree"
