@@ -163,7 +163,12 @@ func _send(req: Dictionary, attempt: int) -> void:
 	var logic: String = req["logic"]
 	var headers: PackedStringArray = (req["headers"] as PackedStringArray).duplicate()
 	if not bool(req["anonymous"]):
+		# A call made for one player is never sent, or retried, with a later player's token.
+		if not _same_session(req):
+			return
 		var token := await _bearer(req)
+		if not _same_session(req):
+			return
 		if token != "":
 			headers.append("Authorization: Bearer " + token)
 	if not _same_session(req):
@@ -231,4 +236,4 @@ func get_public_config() -> void:
 		call_failed.emit("_config", 0, "bad_request", "blazium/game/game_uid is not set", "")
 		return
 	var url := _base() + "/v1/" + _game_uid.uri_encode() + "/_config?channel=" + _channel().uri_encode()
-	_send({"logic": "_config", "url": url, "headers": PackedStringArray(["Accept: application/json"]), "verb": HTTPClient.METHOD_GET, "body": "", "anonymous": true, "scoped": false, "refreshed": false}, 0)
+	_send({"logic": "_config", "url": url, "headers": PackedStringArray(["Accept: application/json"]), "verb": HTTPClient.METHOD_GET, "body": "", "anonymous": true, "scoped": false, "refreshed": false, "epoch": BlaziumGames.session_epoch}, 0)

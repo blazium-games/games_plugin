@@ -774,8 +774,13 @@ func set_presence(status: String) -> void:
 	if status.length() > 40:
 		progress_failed.emit("status is too long")
 		return
+	var token := jwt
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var body := _data(raw)
@@ -789,7 +794,7 @@ func set_presence(status: String) -> void:
 			return
 		_progress({"game_id": game_uid, "kind": "presence", "status": status})
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Reads the newest stable patch note this player has not acknowledged.
 func patch_notices() -> void:
@@ -882,22 +887,30 @@ func queue_event(event_name: String, fields: Dictionary = {}, build_id: String =
 		flush_events()
 
 ## Sends the queued custom events as one batch. A batch the service refuses is dropped; one that could
-## not be sent stays queued for the next flush.
+## not be sent stays queued for the next flush, unless the sign-in changed meanwhile: the batch belongs
+## to the player who queued it and is never sent with a later login.
 func flush_events() -> void:
 	if _event_queue.is_empty() or _event_flushing or jwt == "" or not _valid_uid(game_uid):
 		return
 	var batch: Array = _event_queue.slice(0, 100)
 	_event_queue = _event_queue.slice(batch.size())
+	# Taken before add_child, which can run game code (child_entered_tree) that signs someone else in.
+	var token := jwt
+	var owner := [_login_gen, session_epoch]
 	var request_id := "%s-%d-%d" % [device_uid(), Time.get_unix_time_from_system(), randi()]
 	_event_flushing = true
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_event_flushing = false
 		_note_http(code)
 		var parsed := _data(raw)
 		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
-			_event_queue = batch + _event_queue
+			if owner == [_login_gen, session_epoch]:
+				_event_queue = batch + _event_queue
 			progress_failed.emit(_error_text(parsed, "Events could not be sent"))
 		elif code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Events were refused"))
@@ -905,10 +918,11 @@ func flush_events() -> void:
 			events_flushed.emit(batch.size())
 		http.queue_free()
 	))
-	var err := http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"game_id": game_uid, "kind": "events", "events": batch, "request_id": request_id}))
+	var err := http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"game_id": game_uid, "kind": "events", "events": batch, "request_id": request_id}))
 	if err != OK:
 		_event_flushing = false
-		_event_queue = batch + _event_queue
+		if owner == [_login_gen, session_epoch]:
+			_event_queue = batch + _event_queue
 		http.queue_free()
 
 func _tick_events(delta: float) -> void:
@@ -969,8 +983,13 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0, notice_sig: String = "") -> void:
 	if jwt == "" or not _valid_uid(game_uid) or notice_sig == "":
 		return
+	var token := jwt
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var body := _data(raw)
@@ -989,7 +1008,7 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 			"notice_sig": notice_sig,
 		})
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 func server_unlock_achievement(server_key: String, user_uid: String, slug: String) -> void:
 	if not OS.has_feature("dedicated_server"):
@@ -1050,8 +1069,13 @@ func _progress(body: Dictionary) -> void:
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before writing progress")
 		return
+	var token := jwt
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var parsed := _data(raw)
@@ -1061,7 +1085,7 @@ func _progress(body: Dictionary) -> void:
 			progress_recorded.emit(parsed)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
+	http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
 func _part(body: PackedByteArray, boundary: String, name: String, value: String) -> void:
 	body.append_array(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % [boundary, name, value]).to_utf8_buffer())
