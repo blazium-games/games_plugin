@@ -774,7 +774,9 @@ func set_presence(status: String) -> void:
 	if status.length() > 40:
 		progress_failed.emit("status is too long")
 		return
+	# The status and game belong to the login that asked; a reply after sign-in changes is dropped.
 	var token := jwt
+	var game := game_uid
 	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
@@ -782,9 +784,11 @@ func set_presence(status: String) -> void:
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
+		if token != jwt:
+			http.queue_free()
+			return
 		_note_http(code)
 		var body := _data(raw)
-		http.queue_free()
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(body, "Presence was refused"))
 			return
@@ -792,9 +796,9 @@ func set_presence(status: String) -> void:
 		if not writers.has("client"):
 			progress_failed.emit("This game does not let the client set presence")
 			return
-		_progress({"game_id": game_uid, "kind": "presence", "status": status})
+		_progress({"game_id": game, "kind": "presence", "status": status}, token, game)
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Reads the newest stable patch note this player has not acknowledged.
 func patch_notices() -> void:
@@ -984,6 +988,7 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 	if jwt == "" or not _valid_uid(game_uid) or notice_sig == "":
 		return
 	var token := jwt
+	var game := game_uid
 	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
@@ -991,24 +996,26 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
+		if token != jwt:
+			http.queue_free()
+			return
 		_note_http(code)
 		var body := _data(raw)
-		http.queue_free()
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			return
 		var writers: Array = body.get("presence_writers", [])
 		if not writers.has("scripted_lobby"):
 			return
 		_progress({
-			"game_id": game_uid,
+			"game_id": game,
 			"kind": "presence",
 			"status": status,
 			"lobby_id": lobby_id,
 			"notice_exp": notice_exp,
 			"notice_sig": notice_sig,
-		})
+		}, token, game)
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 func server_unlock_achievement(server_key: String, user_uid: String, slug: String) -> void:
 	if not OS.has_feature("dedicated_server"):
@@ -1065,11 +1072,15 @@ func _server_progress(server_key: String, body: Dictionary) -> void:
 	)
 	http.request(_api() + "/server/progress", ["Authorization: Bearer " + server_key, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
-func _progress(body: Dictionary) -> void:
-	if jwt == "" or not _valid_uid(game_uid):
+## token and game are the login and game an earlier check was made for; empty means the current ones.
+func _progress(body: Dictionary, token: String = "", game: String = "") -> void:
+	if token == "":
+		token = jwt
+	if game == "":
+		game = game_uid
+	if token == "" or not _valid_uid(game):
 		progress_failed.emit("Sign in before writing progress")
 		return
-	var token := jwt
 	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
