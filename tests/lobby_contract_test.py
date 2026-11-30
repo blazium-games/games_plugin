@@ -95,7 +95,7 @@ assert "_socket.close()" in start
 assert start.index("_socket.close()") < start.index("WebSocketPeer.new()")
 cancel = games.split("func cancel_login", 1)[1].split("\nfunc ", 1)[0]
 assert "_socket.close()" in cancel
-assert games.count("_note_http(code)") >= games.count("request_completed.connect")
+assert games.count("_note_http(code, ") >= games.count("request_completed.connect")
 
 # Lobby script API: listing, actions, chat, data and pushes each have their own signal.
 for name in ("lobby_list_received", "lobby_event", "lobby_state_changed", "chat_received", "action_replied", "action_refused", "lobby_data_received", "lobby_left"):
