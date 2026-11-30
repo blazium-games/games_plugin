@@ -289,10 +289,14 @@ func refresh_session() -> bool:
 		return false
 	_refreshing = true
 	var gen := _login_gen
+	var token := jwt
 	var http := HTTPRequest.new()
 	http.timeout = 15.0
 	add_child(http)
-	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + jwt], HTTPClient.METHOD_POST)
+	if gen != _login_gen:
+		http.queue_free()
+		return false
+	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + token], HTTPClient.METHOD_POST)
 	if err != OK:
 		http.queue_free()
 		_refreshing = false
@@ -534,10 +538,14 @@ func request_chat_token() -> Dictionary:
 	if jwt == "" or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking for chat access"}
 	var gen := _login_gen
+	var token := jwt
 	var http := HTTPRequest.new()
 	http.timeout = 15.0
 	add_child(http)
-	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
+	if gen != _login_gen:
+		http.queue_free()
+		return {"ok": false, "error": "the sign-in changed while chat access was requested"}
+	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
 		http.queue_free()
 		return {"ok": false, "error": "the chat request could not be sent"}
 	var result: Array = await http.request_completed
@@ -563,8 +571,16 @@ func _tick_playtime(delta: float) -> void:
 	if seconds > 300:
 		seconds = 300
 	_play_accum = 0.0
+	# The seconds belong to this login and game. add_child can run game code that signs someone else in;
+	# then they are dropped rather than credited to the new player.
+	var token := jwt
+	var game := game_uid
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
@@ -575,7 +591,7 @@ func _tick_playtime(delta: float) -> void:
 			_reporting = false
 		http.queue_free()
 	))
-	var err := http.request(_api() + "/private/library/" + game_uid.uri_encode() + "/playtime", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
+	var err := http.request(_api() + "/private/library/" + game.uri_encode() + "/playtime", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
 	if err != OK:
 		http.queue_free()
 
@@ -735,8 +751,14 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 		query += "?edition=" + edition.uri_encode()
 	if listing_uid != "":
 		query += ("&" if query != "" else "?") + "listing=" + listing_uid.uri_encode()
+	var token := jwt
+	var game := game_uid
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var body := _data(raw)
@@ -746,15 +768,21 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 			ownership_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Reads this player's unlocked achievements and stat values.
 func progress() -> void:
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before reading progress")
 		return
+	var token := jwt
+	var game := game_uid
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var body := _data(raw)
@@ -764,7 +792,7 @@ func progress() -> void:
 			progress_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/player/progress?game_id=" + game.uri_encode(), ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Sets this player's status when presence_writers includes client. A lobby signature is not sent.
 func set_presence(status: String) -> void:
@@ -847,8 +875,13 @@ func _item(path: String, body: Dictionary) -> void:
 	if jwt == "" or not _valid_uid(game_uid):
 		item_failed.emit("Sign in before changing items")
 		return
+	var token := jwt
+	var owner := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	add_child(http)
+	if owner != [_login_gen, session_epoch]:
+		http.queue_free()
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code)
 		var parsed := _data(raw)
@@ -858,7 +891,7 @@ func _item(path: String, body: Dictionary) -> void:
 			item_completed.emit(parsed)
 		http.queue_free()
 	))
-	http.request(_api() + path, ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
+	http.request(_api() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
 func unlock_achievement(slug: String) -> void:
 	_progress({"game_id": game_uid, "kind": "achievement", "slug": slug})
