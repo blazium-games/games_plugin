@@ -157,10 +157,10 @@ func _launch_context_table() -> void:
 		[["--verbose"], "none", {}],
 		[["--blazium-context=daily"], "daily", {}],
 		[["--blazium-context=continue"], "continue", {}],
-		[["--blazium-context=join_lobby:ABC123"], "join_lobby", {"param": "ABC123", "lobby_id": "ABC123"}],
-		[["--blazium-context=custom_level:lvl-9"], "custom_level", {"param": "lvl-9", "level_id": "lvl-9"}],
-		[["--blazium-context=open_popup:promo"], "open_popup", {"param": "promo", "popup": "promo"}],
-		[["--blazium-context=JOIN-LOBBY:x"], "join_lobby", {"param": "x", "lobby_id": "x"}],
+		[["--blazium-context=join_lobby:ABC123"], "join_lobby", {"param": "ABC123", "id": "ABC123", "lobby_id": "ABC123"}],
+		[["--blazium-context=custom_level:lvl-9"], "custom_level", {"param": "lvl-9", "id": "lvl-9", "level_id": "lvl-9"}],
+		[["--blazium-context=open_popup:promo"], "open_popup", {"param": "promo", "name": "promo", "popup": "promo"}],
+		[["--blazium-context=JOIN-LOBBY:x"], "join_lobby", {"param": "x", "id": "x", "lobby_id": "x"}],
 		[["--blazium-context=daily:with:colons"], "daily", {"param": "with:colons"}],
 		[["--blazium-context={\"type\":\"join_lobby\",\"params\":{\"lobby_id\":\"Z\",\"n\":2}}"], "join_lobby", {"lobby_id": "Z", "n": 2.0}],
 		[["--blazium-context={\"type\":\"daily\"}"], "daily", {}],
@@ -171,15 +171,15 @@ func _launch_context_table() -> void:
 		[["--blazium-context=unknown"], "none", {}],
 		[["--blazium-context=unknown:thing"], "none", {}],
 		[["--blazium-context=none"], "none", {}],
-		[["blazium://join_lobby/ROOM7"], "join_lobby", {"param": "ROOM7", "lobby_id": "ROOM7"}],
+		[["blazium://join_lobby/ROOM7"], "join_lobby", {"param": "ROOM7", "id": "ROOM7", "lobby_id": "ROOM7"}],
 		[["blazium://daily"], "daily", {}],
 		[["BLAZIUM://daily/"], "daily", {}],
-		[["blazium://custom_level/a%20b?mode=hard&x=1"], "custom_level", {"param": "a b", "level_id": "a b", "mode": "hard", "x": "1"}],
-		[["blazium://open_popup?name=sale"], "open_popup", {"name": "sale"}],
+		[["blazium://custom_level/a%20b?mode=hard&x=1"], "custom_level", {"param": "a b", "id": "a b", "level_id": "a b", "mode": "hard", "x": "1"}],
+		[["blazium://open_popup?name=sale"], "open_popup", {"name": "sale", "popup": "sale"}],
 		[["blazium://"], "none", {}],
 		[["blazium://wat/1"], "none", {}],
 		[["\"blazium://daily\""], "daily", {}],
-		[["--blazium-context=blazium://join_lobby/Q"], "join_lobby", {"param": "Q", "lobby_id": "Q"}],
+		[["--blazium-context=blazium://join_lobby/Q"], "join_lobby", {"param": "Q", "id": "Q", "lobby_id": "Q"}],
 		# The flag wins over a URL, and a bad flag does not hide a good URL.
 		[["blazium://daily", "--blazium-context=continue"], "continue", {}],
 		[["--blazium-context=bad", "blazium://daily"], "daily", {}],
@@ -402,6 +402,11 @@ func _web_events() -> void:
 	fake.sdk.emit_event("launch.intent", {"type": "daily", "params": {"a": "b"}})
 	fake.sdk.emit_event("launch.intent", {"type": "custom_level"})
 	_check(seen["intent"] == [["daily", {"a": "b"}], ["custom_level", {}]], "event: launch.intent: %s" % [seen["intent"]])
+	# The host sends open_popup {name} and join_lobby {id}; the alias keys are added.
+	seen["intent"].clear()
+	fake.sdk.emit_event("launch.intent", {"type": "open_popup", "params": {"name": "daily"}})
+	fake.sdk.emit_event("launch.intent", {"type": "join_lobby", "params": {"id": "R1"}})
+	_check(seen["intent"] == [["open_popup", {"name": "daily", "popup": "daily"}], ["join_lobby", {"id": "R1", "lobby_id": "R1"}]], "event: launch.intent aliases: %s" % [seen["intent"]])
 	fake.sdk.emit_event("audio.host_mute", {"muted": true})
 	fake.sdk.emit_event("audio.host_mute", {"muted": false})
 	_check(seen["mute"] == [true, false], "event: audio.host_mute")

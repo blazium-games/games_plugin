@@ -308,13 +308,27 @@ static func _build_context(type: String, param: String, extra: Dictionary) -> Di
 	if param != "":
 		params["param"] = param
 		match type:
-			"join_lobby":
-				params["lobby_id"] = param
-			"custom_level":
-				params["level_id"] = param
+			"join_lobby", "custom_level":
+				params["id"] = param
 			"open_popup":
-				params["popup"] = param
-	return {"type": type, "params": params}
+				params["name"] = param
+	return {"type": type, "params": add_param_aliases(type, params)}
+
+## The host sends open_popup {name}, join_lobby {id} and custom_level {id}. Adds the alias keys
+## (popup, lobby_id, level_id) so a game can read either form. Existing keys are kept.
+static func add_param_aliases(type: String, params: Dictionary) -> Dictionary:
+	var out := params.duplicate(true)
+	match type:
+		"open_popup":
+			if out.has("name") and not out.has("popup"):
+				out["popup"] = out["name"]
+		"join_lobby":
+			if out.has("id") and not out.has("lobby_id"):
+				out["lobby_id"] = out["id"]
+		"custom_level":
+			if out.has("id") and not out.has("level_id"):
+				out["level_id"] = out["id"]
+	return out
 
 ## A launch context from the SDK or a JSON argument. A dictionary with an unknown or missing type is "none"
 ## (an empty dictionary when `strict`, so a bad command-line value does not hide a later argument).
@@ -327,7 +341,7 @@ static func normalize_context(raw: Variant, strict := false) -> Dictionary:
 	var params = raw.get("params", {})
 	if typeof(params) != TYPE_DICTIONARY:
 		params = {}
-	return {"type": type, "params": params.duplicate(true)}
+	return {"type": type, "params": add_param_aliases(type, params)}
 
 static func error_result(code: String, message: String, retryable := false, details = null) -> Dictionary:
 	return {"ok": false, "error": {"code": code, "message": message, "retryable": retryable, "details": details}}
@@ -478,7 +492,8 @@ func handle_event(event_name: String, data: Dictionary) -> void:
 			wallet_synced.emit()
 		"launch.intent":
 			var params = data.get("params", {})
-			launch_intent_received.emit(str(data.get("type", "none")), params if typeof(params) == TYPE_DICTIONARY else {})
+			var intent_type := str(data.get("type", "none"))
+			launch_intent_received.emit(intent_type, add_param_aliases(intent_type, params if typeof(params) == TYPE_DICTIONARY else {}))
 		"audio.host_mute":
 			audio_host_muted.emit(bool(data.get("muted", false)))
 		"lobby.credentials_invalidated":
