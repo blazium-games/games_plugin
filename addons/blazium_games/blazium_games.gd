@@ -30,6 +30,9 @@ signal patch_notices_failed(message: String)
 signal item_completed(body: Dictionary)
 signal item_failed(message: String)
 signal events_flushed(count: int)
+## The guest session this game held was merged into the account that just signed in. status is
+## done, pending, skipped or none; guest_id is the guest that was merged.
+signal guest_merged(status: String, guest_id: String)
 
 const DEVICE_FILE := "user://blazium_device.cfg"
 const MAX_QUEUED_EVENTS := 500
@@ -102,6 +105,13 @@ var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
 var _device_uid := ""
+## The guest Scripted API token request_scoped_token("sapi") last returned, sent once with the next
+## sign-in so the guest's progress follows the player. It is a secret: never logged, saved or emitted.
+## It outlives forget_scoped_tokens (start_login clears the cache first) and is dropped when a login completes.
+var _guest_sapi_token := ""
+var _guest_sapi_until := 0
+## What the service said about the last guest merge: {"status", "guest_id"}, or {}.
+var last_merged_guest := {}
 
 ## Changes whenever the signed-in account may change (sign-out, a new sign-in, a restore). It is shared
 ## by every node in the process: lobby and ICE nodes record it when they are admitted and drop the
@@ -124,6 +134,27 @@ func _end_account_session() -> void:
 		return
 	tree.call_group("blazium_lobby", "forget_session")
 	tree.call_group("blazium_ice", "forget_session")
+
+## Called when the page hosting the game switched the account in place (sign-in or sign-out in the
+## browser) without this node signing anyone in. Ends what the previous account opened, exactly like a
+## sign-in change: session_epoch moves on, scoped tokens are dropped, and lobby and ICE nodes forget their session.
+func adopt_bridge_session() -> void:
+	_drop_guest_token()
+	_end_account_session()
+
+func _drop_guest_token() -> void:
+	_guest_sapi_token = ""
+	_guest_sapi_until = 0
+
+## The message that hands a held guest token to the login service, or "" when there is none (or it ran out).
+func _bind_guest_message() -> String:
+	if _guest_sapi_token == "" or Time.get_ticks_msec() >= _guest_sapi_until:
+		return ""
+	return JSON.stringify({"action": "bind_guest", "token": _guest_sapi_token, "device_uid": device_uid()})
+
+func _send_login_text(text: String) -> void:
+	if _socket != null:
+		_socket.send_text(text)
 
 ## Forgets the Steam session of the previous player; a Steam reply still in flight is dropped.
 func _drop_steam_session() -> void:
@@ -199,7 +230,14 @@ func _process(delta: float) -> void:
 func _on_message(message: Dictionary) -> void:
 	var action := str(message.get("action", ""))
 	if action == "conn_id" or action == "id":
-		_socket.send_text('{"action":"getlogin"}')
+		_send_login_text('{"action":"getlogin"}')
+		# Hand over the guest session so its progress follows the player. A refusal never stops the sign-in.
+		var bind := _bind_guest_message()
+		if bind != "":
+			_send_login_text(bind)
+	elif action == "guest_bound" or action == "guest_bind_failed":
+		# Non-fatal and silent: sign-in continues either way.
+		pass
 	elif action == "login_url" or action == "getlogin":
 		var url := str(message.get("login_url", message.get("url", "")))
 		if url != "":
@@ -222,10 +260,18 @@ func _on_message(message: Dictionary) -> void:
 		_login_elapsed = 0.0
 		_session_expired_sent = false
 		user_id = str(message.get("uid", message.get("user_id", "")))
-		_socket.close()
+		_drop_guest_token()
+		if _socket != null:
+			_socket.close()
 		_socket = null
 		_save_session()
+		var merged = message.get("merged_guest", null)
+		last_merged_guest = {}
+		if typeof(merged) == TYPE_DICTIONARY:
+			last_merged_guest = {"status": str(merged.get("status", "none")), "guest_id": str(merged.get("guest_id", ""))}
 		logged_in.emit(jwt)
+		if not last_merged_guest.is_empty():
+			guest_merged.emit(last_merged_guest["status"], last_merged_guest["guest_id"])
 	elif action == "error":
 		login_failed.emit(str(message.get("message", "Login failed")))
 
@@ -341,6 +387,7 @@ func restore_session_from(token: String) -> void:
 		login_failed.emit("The saved sign-in could not be renewed")
 		return
 	_reporting = true
+	_drop_guest_token()
 	logged_in.emit(jwt)
 
 ## Reads the login saved by an earlier run when persist_session is on. Emits logged_in or login_failed.
@@ -358,6 +405,7 @@ func restore_session() -> void:
 ## Signs out: the service ends this login, and the saved copy and cached tokens are dropped.
 func logout() -> void:
 	_end_account_session()
+	_drop_guest_token()
 	var token := jwt
 	cancel_login()
 	_new_login_session()
@@ -551,6 +599,33 @@ func request_chat_token() -> Dictionary:
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(body, "chat access was refused")}
+	return body
+
+## Asks whether the guest session this game held was merged into the signed-in account. Needs a login.
+## Use it with await. The reply is the service's body, {"ok": true, "merged_guest": {"status", "guest_id"} | null},
+## or {"ok": false, "error": "text"}. status is done, pending, skipped or none: poll again while it is pending.
+func merge_status() -> Dictionary:
+	if jwt == "" or not _valid_uid(game_uid) or not is_inside_tree():
+		return {"ok": false, "error": "sign in before asking about a guest merge"}
+	var gen := _login_gen
+	var http := HTTPRequest.new()
+	http.timeout = 15.0
+	add_child(http)
+	var url := _api() + "/runtime/games/" + game_uid.uri_encode() + "/auth/merge-status"
+	if http.request(url, ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET) != OK:
+		http.queue_free()
+		return {"ok": false, "error": "the merge status request could not be sent"}
+	var result: Array = await http.request_completed
+	http.queue_free()
+	if gen != _login_gen:
+		return {"ok": false, "error": "the sign-in changed while the merge status was requested"}
+	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
+		return {"ok": false, "error": "the merge status could not be reached"}
+	var code: int = result[1]
+	_note_http(code)
+	var body = _data(result[3])
+	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
+		return {"ok": false, "error": _error_text(body, "the merge status was refused")}
 	return body
 
 func _tick_playtime(delta: float) -> void:
@@ -1180,6 +1255,10 @@ func request_scoped_token(audience: String) -> Dictionary:
 	}
 	if reply["guest"]:
 		reply["user_id"] = str(parsed.get("user_id", ""))
+		if want == "sapi":
+			# Kept apart from the cache: start_login() clears the cache, and this token is what bind_guest sends.
+			_guest_sapi_token = reply["token"]
+			_guest_sapi_until = Time.get_ticks_msec() + maxi(0, seconds) * 1000
 	var margin := 60 if seconds > 120 else int(seconds / 2.0)
 	_scoped_tokens[want] = {"reply": reply, "until": Time.get_ticks_msec() + maxi(0, seconds - margin) * 1000}
 	return reply.duplicate()
