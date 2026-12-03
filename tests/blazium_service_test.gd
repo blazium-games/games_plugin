@@ -45,7 +45,8 @@ class FakeBridge:
 	var sdk := FakeSdk.new()
 	var callbacks_created := 0
 	func eval(_code: String, _global := false):
-		return present
+		# The web engine returns a JavaScript boolean as the integer 1 or 0, not as a bool.
+		return 1 if present else 0
 	func get_interface(name: String):
 		return sdk if present and name == "Blazium" else null
 	func create_callback(callable: Callable):
