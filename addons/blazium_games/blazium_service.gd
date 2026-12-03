@@ -10,7 +10,7 @@ extends Node
 ## A game that never uses this node behaves exactly as before.
 ##
 ## Setup: the plugin does not manage autoloads, so add the node yourself in Project Settings > Globals:
-##   BlaziumService="*res://addons/blazium_games/blazium_service.gd"
+##   BlaziumBridge="*res://addons/blazium_games/blazium_service.gd"
 ##
 ## Startup: wait for `initialized`. It fires once, with ok = true and the init payload when the SDK
 ## answered, or with ok = false and {} when there is no SDK (desktop) or it did not answer within
