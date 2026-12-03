@@ -42,7 +42,7 @@ assert "var launch_context" in service
 
 # Games add the autoload themselves because the plugin manages none.
 assert "add_autoload_singleton" not in plugin
-assert 'BlaziumService="*res://addons/blazium_games/blazium_service.gd"' in service
+assert 'BlaziumBridge="*res://addons/blazium_games/blazium_service.gd"' in service
 
 # ---- Web bridging: callback retention, one JavaScript seam, never blocks ----
 assert "func _js_bridge() -> Object:" in service
