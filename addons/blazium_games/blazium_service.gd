@@ -399,7 +399,8 @@ static func desktop_token_error(reply: Dictionary) -> Dictionary:
 
 func _probe() -> void:
 	var present = _bridge.eval("typeof window !== 'undefined' && typeof window.Blazium !== 'undefined' && window.Blazium !== null", true)
-	if present != true:
+	# The web engine hands a JavaScript boolean back as the integer 1 or 0, so compare by truth, not by `== true`.
+	if not bool(present):
 		return
 	_sdk = _bridge.get_interface("Blazium")
 	if _sdk == null:

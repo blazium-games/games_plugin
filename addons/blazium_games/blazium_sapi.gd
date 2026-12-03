@@ -34,7 +34,8 @@ func _discord_application_id() -> String:
 	if bridge == null:
 		return ""
 	var embedded = bridge.eval("typeof window !== 'undefined' && !!window.DiscordEmbed && window.DiscordEmbed.isDiscordEmbed()", true)
-	if embedded != true:
+	# The web engine returns a JavaScript boolean as the integer 1 or 0.
+	if not bool(embedded):
 		return ""
 	var host := str(bridge.eval("window.location.hostname", true))
 	if not host.ends_with(".discordsays.com"):
