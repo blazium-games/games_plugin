@@ -336,10 +336,11 @@ func refresh_session() -> bool:
 		return false
 	_refreshing = true
 	var gen := _login_gen
+	var token := jwt
 	var http := HTTPRequest.new()
 	http.timeout = 15.0
 	add_child(http)
-	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + jwt], HTTPClient.METHOD_POST)
+	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + token], HTTPClient.METHOD_POST)
 	if err != OK:
 		http.queue_free()
 		_refreshing = false
@@ -352,7 +353,7 @@ func refresh_session() -> bool:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return false
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, token)
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY or str(body.get("token", "")) == "":
 		return false
@@ -583,10 +584,11 @@ func request_chat_token() -> Dictionary:
 	if jwt == "" or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking for chat access"}
 	var gen := _login_gen
+	var token := jwt
 	var http := HTTPRequest.new()
 	http.timeout = 15.0
 	add_child(http)
-	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
+	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
 		http.queue_free()
 		return {"ok": false, "error": "the chat request could not be sent"}
 	var result: Array = await http.request_completed
@@ -596,7 +598,7 @@ func request_chat_token() -> Dictionary:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return {"ok": false, "error": "the chat service could not be reached"}
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, token)
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(body, "chat access was refused")}
@@ -641,17 +643,18 @@ func _tick_playtime(delta: float) -> void:
 	_play_accum = 0.0
 	var http := HTTPRequest.new()
 	add_child(http)
+	var token := jwt
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
 		var body = parsed
 		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("data", null)) == TYPE_DICTIONARY:
 			body = parsed["data"]
-		if code == 401 or (typeof(body) == TYPE_DICTIONARY and str(body.get("logged_on", "")) == "false"):
+		if (code == 401 and token == jwt) or (typeof(body) == TYPE_DICTIONARY and str(body.get("logged_on", "")) == "false"):
 			_reporting = false
 		http.queue_free()
 	))
-	var err := http.request(_api() + "/private/library/" + game_uid.uri_encode() + "/playtime", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
+	var err := http.request(_api() + "/private/library/" + game_uid.uri_encode() + "/playtime", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
 	if err != OK:
 		http.queue_free()
 
@@ -673,15 +676,17 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 		if gen != _steam_gen:
 			http.queue_free()
 			return
-		_note_http(code)
+		# The ticket is the only credential sent; refusing it says nothing about the Blazium login.
+		_note_http(code, "")
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			steam_sign_in_failed.emit(_error_text(body, "Steam sign-in failed"))
 		else:
 			steam_token = str(body.get("token", ""))
 			steam_id = str(body.get("steam_id", ""))
-			# Scoped tokens may have come from the Steam session this one replaces.
-			forget_scoped_tokens()
+			# Scoped tokens come from the Steam session only when there is no Blazium login.
+			if jwt == "":
+				forget_scoped_tokens()
 			if steam_token == "":
 				steam_sign_in_failed.emit("Steam sign-in had no token")
 			else:
@@ -692,7 +697,9 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 
 ## Files an in-game bug. Uses the Steam session when one is stored, otherwise the Blazium login.
 func report_bug(message: String, client_version: String = "", os_name: String = "", arch: String = "", log_text: String = "", screenshot_path: String = "", build_id: String = "") -> void:
-	var token := steam_token if steam_token != "" else jwt
+	var steam := steam_token != ""
+	var token := steam_token if steam else jwt
+	var login := "" if steam else token
 	if token == "" or not _valid_uid(game_uid):
 		bug_report_failed.emit("Sign in before reporting a bug")
 		return
@@ -718,14 +725,14 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, login)
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			bug_report_failed.emit(_error_text(parsed, "Bug report failed"))
 		else:
 			bug_reported.emit(str(parsed.get("bug_uid", "")))
 		http.queue_free()
-	, token == steam_token))
+	, steam))
 	var headers := PackedStringArray([
 		"Authorization: Bearer " + token,
 		"Content-Type: multipart/form-data; boundary=" + boundary,
@@ -742,21 +749,23 @@ func ack_bug_notices(uids: Array) -> void:
 	_bug_notice("POST", JSON.stringify({"uids": uids}))
 
 func _bug_notice(method: String, raw_body: String) -> void:
-	var token := steam_token if steam_token != "" else jwt
+	var steam := steam_token != ""
+	var token := steam_token if steam else jwt
+	var login := "" if steam else token
 	if token == "" or not _valid_uid(game_uid):
 		bug_notices_failed.emit("Sign in before reading bug notices")
 		return
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, login)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			bug_notices_failed.emit(_error_text(body, "Bug notices were refused"))
 		else:
 			bug_notices_ready.emit(body)
 		http.queue_free()
-	, token == steam_token))
+	, steam))
 	var verb := HTTPClient.METHOD_GET if method == "GET" else HTTPClient.METHOD_POST
 	var path := "/bugs/notices" if method == "GET" else "/bugs/notices/ack"
 	var headers := PackedStringArray(["Authorization: Bearer " + token, "Content-Type: application/json", "X-App-Id: " + game_uid])
@@ -813,8 +822,9 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 		query += ("&" if query != "" else "?") + "listing=" + listing_uid.uri_encode()
 	var http := HTTPRequest.new()
 	add_child(http)
+	var token := jwt
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			ownership_failed.emit(_error_text(body, "Ownership check failed"))
@@ -822,7 +832,7 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 			ownership_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Reads this player's unlocked achievements and stat values.
 func progress() -> void:
@@ -831,8 +841,9 @@ func progress() -> void:
 		return
 	var http := HTTPRequest.new()
 	add_child(http)
+	var token := jwt
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(body, "Progress read failed"))
@@ -840,7 +851,7 @@ func progress() -> void:
 			progress_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Sets this player's status when presence_writers includes client. A lobby signature is not sent.
 func set_presence(status: String) -> void:
@@ -863,7 +874,7 @@ func set_presence(status: String) -> void:
 		if token != jwt:
 			http.queue_free()
 			return
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(body, "Presence was refused"))
@@ -885,21 +896,23 @@ func ack_patch_notices(uids: Array) -> void:
 	_patch("POST", JSON.stringify({"uids": uids}))
 
 func _patch(method: String, raw_body: String) -> void:
-	var token := steam_token if steam_token != "" else jwt
+	var steam := steam_token != ""
+	var token := steam_token if steam else jwt
+	var login := "" if steam else token
 	if token == "" or not _valid_uid(game_uid):
 		patch_notices_failed.emit("Sign in before reading patch notes")
 		return
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, login)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			patch_notices_failed.emit(_error_text(body, "Patch notes were refused"))
 		else:
 			patch_notices_ready.emit(body)
 		http.queue_free()
-	, token == steam_token))
+	, steam))
 	var verb := HTTPClient.METHOD_GET if method == "GET" else HTTPClient.METHOD_POST
 	var path := "/patch/notices" if method == "GET" else "/patch/notices/ack"
 	http.request(_api() + "/games/" + game_uid.uri_encode() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], verb, raw_body)
@@ -925,8 +938,9 @@ func _item(path: String, body: Dictionary) -> void:
 		return
 	var http := HTTPRequest.new()
 	add_child(http)
+	var token := jwt
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			item_failed.emit(_error_text(parsed, "The item action was refused"))
@@ -934,7 +948,7 @@ func _item(path: String, body: Dictionary) -> void:
 			item_completed.emit(parsed)
 		http.queue_free()
 	))
-	http.request(_api() + path, ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
+	http.request(_api() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
 func unlock_achievement(slug: String) -> void:
 	_progress({"game_id": game_uid, "kind": "achievement", "slug": slug})
@@ -986,7 +1000,7 @@ func flush_events() -> void:
 		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_event_flushing = false
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
 			if owner == [_login_gen, session_epoch]:
@@ -1049,7 +1063,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, "")
 		if code < 200 or code >= 300:
 			progress_failed.emit(_error_text(_data(raw), "Launch events were refused"))
 		else:
@@ -1075,7 +1089,7 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 		if token != jwt:
 			http.queue_free()
 			return
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			return
@@ -1125,7 +1139,7 @@ func server_progress(server_key: String, user_uid: String) -> Dictionary:
 	if result.size() < 4:
 		return {"ok": false, "error": "Progress read failed"}
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, "")
 	var parsed = _data(result[3])
 	if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(parsed, "Progress read failed")}
@@ -1138,7 +1152,7 @@ func _server_progress(server_key: String, body: Dictionary) -> void:
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, "")
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Progress write failed"))
@@ -1164,7 +1178,7 @@ func _progress(body: Dictionary, token: String = "", game: String = "") -> void:
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Progress write failed"))
@@ -1202,11 +1216,14 @@ func request_scoped_token(audience: String) -> Dictionary:
 	var url := ""
 	var headers := PackedStringArray(["Content-Type: application/json"])
 	var body := ""
+	var login := ""
+	var play_session := false
 	if jwt != "":
 		if not _valid_uid(game_uid):
 			return _token_failure("bad_request", "blazium/game/game_uid must be the project UUID")
+		login = jwt
 		url = _api() + "/private/games/" + game_uid.uri_encode() + "/tokens"
-		headers.append("Authorization: Bearer " + jwt)
+		headers.append("Authorization: Bearer " + login)
 		body = JSON.stringify({"audience": want})
 	elif steam_token != "" and _valid_uid(game_uid):
 		# A Steam-only player has no Blazium login. The Steam session asks for the same short-lived token
@@ -1218,6 +1235,7 @@ func request_scoped_token(audience: String) -> Dictionary:
 		if url == "":
 			return _token_failure("no_host", "this page cannot ask for a token")
 		body = JSON.stringify({"audience": want})
+		play_session = true
 	else:
 		return _token_failure("not_logged_on", "sign in before asking for a token")
 	if not is_inside_tree():
@@ -1237,8 +1255,11 @@ func request_scoped_token(audience: String) -> Dictionary:
 		return _token_failure("service_unavailable", "the token service could not be reached")
 	var code: int = result[1]
 	var parsed = JSON.parse_string((result[3] as PackedByteArray).get_string_from_utf8())
-	if code == 401:
-		_note_http(code)
+	if code == 401 and play_session:
+		# A browser game has no login; the play origin's cookie is the session this refusal ends.
+		_session_over()
+	else:
+		_note_http(code, login)
 	if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY or str(parsed.get("token", "")) == "":
 		var key := "http_%d" % code
 		if typeof(parsed) == TYPE_DICTIONARY and str(parsed.get("code", "")) != "":
@@ -1285,9 +1306,15 @@ func _web_token_url() -> String:
 		return ""
 	return origin + "/blazium/token"
 
-func _note_http(code: int) -> void:
-	if code != 401:
+## Call with every reply. login is the Blazium login the request was authorized with, taken when the
+## request was made, or "" when it sent none (a Steam ticket or session, a server key, no credential).
+## Only a 401 for the current login ends it: any other refusal fails that call alone.
+func _note_http(code: int, login: String) -> void:
+	if code != 401 or login == "" or login != jwt:
 		return
+	_session_over()
+
+func _session_over() -> void:
 	forget_scoped_tokens()
 	_reporting = false
 	if _session_expired_sent:
