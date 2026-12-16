@@ -66,6 +66,9 @@ func note_lobby(result: Dictionary) -> void:
 		ice_session_id = admitted
 
 func fetch_ice(jwt: String, _session_id: String) -> void:
+	if OS.get_name() == "Web":
+		_fetch_ice_web(_session_id)
+		return
 	if _epoch != BlaziumGames.session_epoch:
 		forget_session()
 	if _hold:
@@ -105,6 +108,28 @@ func _on_ice(result: int, code: int, _headers: PackedStringArray, body: PackedBy
 		ice_denied.emit()
 		return
 	ice_servers = parsed["ice_servers"]
+	ice_servers_received.emit(ice_servers)
+
+func _fetch_ice_web(session_id: String) -> void:
+	if not is_inside_tree():
+		ice_denied.emit()
+		return
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or not bridge.has_method("call_service"):
+		ice_denied.emit()
+		return
+	var res: Dictionary = await bridge.call_service("lobby.iceServers", {"session_id": session_id})
+	var data = res.get("data", {})
+	if not bool(res.get("ok", false)) or typeof(data) != TYPE_DICTIONARY:
+		ice_servers = []
+		ice_denied.emit()
+		return
+	var servers = data.get("ice_servers", data.get("servers", []))
+	if typeof(servers) != TYPE_ARRAY:
+		ice_servers = []
+		ice_denied.emit()
+		return
+	ice_servers = servers
 	ice_servers_received.emit(ice_servers)
 
 func signal_url() -> String:

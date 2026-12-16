@@ -95,6 +95,9 @@ func _enter_tree() -> void:
 		forget_session()
 
 func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> void:
+	if OS.get_name() == "Web":
+		_web_lobby("create", lobby_type)
+		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
 		lobby_failed.emit("blazium/game/game_uid must be the project UUID")
@@ -113,6 +116,9 @@ func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> 
 	_ask_service(jwt, "/private/lobbies", {"game_uid": game_uid, "lobby_type": lobby_type})
 
 func join_lobby(jwt: String, lobby_id: String, options: Dictionary = {}) -> void:
+	if OS.get_name() == "Web":
+		_web_lobby("join", lobby_id)
+		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
 		lobby_failed.emit("blazium/game/game_uid must be the project UUID")
@@ -138,6 +144,9 @@ func subscribe_lobbies(jwt: String = "") -> void:
 	_listing("subscribe_lobbies", jwt)
 
 func _listing(op: String, jwt: String) -> void:
+	if OS.get_name() == "Web":
+		_web_lobby("list", "")
+		return
 	if is_open():
 		_send(op, {})
 		return
@@ -153,7 +162,25 @@ func _listing(op: String, jwt: String) -> void:
 
 ## Sends op "game_action" to the lobby script. Actions run once the lobby is "in_game", except
 ## "start_game". The reply comes back as action_replied or action_refused. Returns the request id.
+func _page_call(method: String, params: Dictionary = {}) -> Dictionary:
+	if not is_inside_tree():
+		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or not bridge.has_method("call_service"):
+		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
+	var res = await bridge.call_service(method, params)
+	return res if typeof(res) == TYPE_DICTIONARY else {"ok": false, "error": {"code": "SERVER_ERROR", "message": "SERVER_ERROR"}}
+
 func send_action(action_id: String, params: Dictionary = {}) -> String:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _page_call("lobby.send", {"action_id": action_id, "params": params, "lobby": _lobby_id})
+		if not bool(res.get("ok", false)):
+			var err = res.get("error", {})
+			var code := str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST"
+			action_refused.emit(action_id, code, code)
+			return ""
+		var data = res.get("data", {})
+		return str(data.get("request_id", "")) if typeof(data) == TYPE_DICTIONARY else ""
 	if _lobby_id == "" or not is_open():
 		action_refused.emit(action_id, "NO_LOBBY", "Join a lobby first")
 		return ""
@@ -176,6 +203,12 @@ func kick(peer_id: String) -> String:
 
 ## Says something to everyone in the lobby. The script may filter it with _can_peer_chat.
 func send_chat(message: String, meta: Dictionary = {}) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _page_call("lobby.chat", {"message": message, "meta": meta, "lobby": _lobby_id})
+		if not bool(res.get("ok", false)):
+			var err = res.get("error", {})
+			lobby_failed.emit(str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST")
+		return
 	if _lobby_id == "" or not is_open():
 		lobby_failed.emit("Join a lobby first")
 		return
@@ -186,6 +219,14 @@ func send_chat(message: String, meta: Dictionary = {}) -> void:
 
 ## Reads this lobby's public_data, private_data or tags; lobby_data_received answers.
 func get_lobby_data(keys: Array = ["public_data", "tags"]) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _page_call("lobby.data", {"keys": keys, "lobby": _lobby_id})
+		if not bool(res.get("ok", false)):
+			lobby_failed.emit("NO_HOST")
+		else:
+			var data = res.get("data", {})
+			lobby_data_received.emit(data if typeof(data) == TYPE_DICTIONARY else {})
+		return
 	if _lobby_id == "" or not is_open():
 		lobby_failed.emit("Join a lobby first")
 		return
@@ -448,7 +489,39 @@ func _reply_error(message: Dictionary) -> Array:
 		reason = "Lobby request failed"
 	return [str(err.get("code", "")), reason]
 
+func _web_lobby(kind: String, id: String) -> void:
+	if not is_inside_tree():
+		lobby_failed.emit("NO_HOST")
+		return
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or not bridge.has_method("call_service"):
+		lobby_failed.emit("NO_HOST")
+		return
+	var res: Dictionary = await bridge.call_service("lobby.token", {})
+	if not bool(res.get("ok", false)):
+		var err = res.get("error", {})
+		lobby_failed.emit(str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST")
+		return
+	if kind == "create":
+		lobby_created.emit(id)
+	elif kind == "join":
+		lobby_joined.emit(id)
+	else:
+		var listed: Dictionary = await bridge.call_service("lobby.config", {})
+		var rows: Array = []
+		var data = listed.get("data", {})
+		if typeof(data) == TYPE_DICTIONARY and typeof(data.get("lobbies", null)) == TYPE_ARRAY:
+			rows = data["lobbies"]
+		lobby_list_received.emit(rows)
+
 func leave_lobby() -> void:
+	if OS.get_name() == "Web":
+		if is_inside_tree():
+			var bridge = get_node_or_null("/root/BlaziumBridge")
+			if bridge != null and bridge.has_method("call_service"):
+				bridge.call_service("lobby.forget", {})
+		lobby_left.emit()
+		return
 	var was_in := _lobby_id != ""
 	if _socket != null and _socket.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		_send("leave_lobby", {})
