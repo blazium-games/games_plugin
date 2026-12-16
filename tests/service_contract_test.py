@@ -110,4 +110,15 @@ assert "_guest_sapi_token = reply" in rst
 # The addon signs in over the websocket only; there is no polling body to extend.
 assert "/api/v1/session" not in games and '"guest_token"' not in games
 
+# Web player calls go through the bridge. Server and mint-key calls stay refused.
+logout = games.split("func logout", 1)[1].split("\nfunc ", 1)[0]
+assert 'await _bridge_call("auth.logout", {})' in logout
+assert logout.index('_bridge_call("auth.logout"') < logout.index("_end_account_session()")
+notices = games.split("func bug_notices", 1)[1].split("\nfunc ", 1)[0]
+assert "bug_notices_failed.emit" in notices
+assert '_bridge_call("bugs.notices"' in notices
+assert 'progress_failed.emit("NOT_SUPPORTED")' in games
+assert 'item_failed.emit("NOT_SUPPORTED")' in games
+assert 'return {"ok": false, "error": "NOT_SUPPORTED"}' in games
+
 print("service contract ok")

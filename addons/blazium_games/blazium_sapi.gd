@@ -113,6 +113,9 @@ static func _new_key() -> String:
 ## opts: method ("POST" default, "GET", "PUT", "PATCH", "DELETE"), anonymous (bool, send no token),
 ## idempotency_key (String; a non-GET call gets one so retries apply once), channel (String).
 func invoke(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void:
+	if OS.get_name() == "Web":
+		_invoke_web(logic, args, opts)
+		return
 	if not _valid_logic(logic):
 		call_failed.emit(logic, 0, "bad_request", "logic names are lowercase letters, digits, _ and -", "")
 		return
@@ -230,7 +233,30 @@ static func _header(headers: PackedStringArray, name: String) -> String:
 	return ""
 
 ## Reads the public remote config values for the channel. Emits call_completed with logic "_config".
+func _invoke_web(logic: String, args: Dictionary, opts: Dictionary) -> void:
+	if not is_inside_tree():
+		call_failed.emit(logic, 0, "NO_HOST", "no Blazium host is available", "")
+		return
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or not bridge.has_method("call_service"):
+		call_failed.emit(logic, 0, "NO_HOST", "no Blazium host is available", "")
+		return
+	var res: Dictionary = await bridge.call_service("sapi.call", {"logic": logic, "args": args, "method": str(opts.get("method", "POST"))})
+	if bool(res.get("ok", false)):
+		call_completed.emit(logic, 200, res.get("data", {}), "")
+		return
+	var err = res.get("error", {})
+	var key := "NO_HOST"
+	var message := "no Blazium host is available"
+	if typeof(err) == TYPE_DICTIONARY:
+		key = str(err.get("code", key))
+		message = str(err.get("message", message))
+	call_failed.emit(logic, 0, key, message, "")
+
 func get_public_config() -> void:
+	if OS.get_name() == "Web":
+		_invoke_web("_config", {}, {"method": "GET"})
+		return
 	if _game_uid == "":
 		_game_uid = str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if _game_uid == "":

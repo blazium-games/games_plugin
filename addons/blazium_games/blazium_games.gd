@@ -136,6 +136,32 @@ func _end_account_session() -> void:
 	tree.call_group("blazium_lobby", "forget_session")
 	tree.call_group("blazium_ice", "forget_session")
 
+## Asks the play page. The browser never holds a login JWT, so player calls go through window.Blazium.
+func _bridge_call(method: String, params: Dictionary = {}) -> Dictionary:
+	if not is_inside_tree():
+		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or not bridge.has_method("call_service"):
+		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
+	var res = await bridge.call_service(method, params)
+	if typeof(res) != TYPE_DICTIONARY:
+		return {"ok": false, "error": {"code": "SERVER_ERROR", "message": "SERVER_ERROR"}}
+	return res
+
+func _bridge_error(res: Dictionary, fallback: String) -> String:
+	var err = res.get("error", {})
+	if typeof(err) == TYPE_DICTIONARY:
+		var code := str(err.get("code", ""))
+		if code != "":
+			return code
+	elif typeof(err) == TYPE_STRING and str(err) != "":
+		return str(err)
+	return fallback
+
+func _bridge_data(res: Dictionary) -> Dictionary:
+	var data = res.get("data", {})
+	return data if typeof(data) == TYPE_DICTIONARY else {}
+
 ## Called when the page hosting the game switched the account in place (sign-in or sign-out in the
 ## browser) without this node signing anyone in. Ends what the previous account opened, exactly like a
 ## sign-in change: session_epoch moves on, scoped tokens are dropped, and lobby and ICE nodes forget their session.
@@ -164,6 +190,14 @@ func _drop_steam_session() -> void:
 	steam_id = ""
 
 func start_login() -> void:
+	if OS.get_name() == "Web":
+		forget_scoped_tokens()
+		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
+		if bridge != null and bridge.has_method("prompt_sign_in"):
+			bridge.prompt_sign_in("")
+		else:
+			login_failed.emit("NO_HOST")
+		return
 	_end_account_session()
 	if not _valid_uid(game_uid):
 		login_failed.emit("blazium/game/game_uid must be the project UUID")
@@ -405,6 +439,11 @@ func restore_session() -> void:
 
 ## Signs out: the service ends this login, and the saved copy and cached tokens are dropped.
 func logout() -> void:
+	if OS.get_name() == "Web":
+		await _bridge_call("auth.logout", {})
+		_end_account_session()
+		logged_out.emit()
+		return
 	_end_account_session()
 	_drop_guest_token()
 	var token := jwt
@@ -580,6 +619,13 @@ func _forget_legacy_session_file() -> void:
 ## Asks for the chat sign-in details (host, port, nick and a ten minute password) for the Blazium IRC
 ## server. Use it with await. It needs a login. The reply is the service's fields, or {"ok": false, "error"}.
 func request_chat_token() -> Dictionary:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("chat.token", {})
+		if not bool(res.get("ok", false)):
+			return {"ok": false, "error": _bridge_error(res, "NO_HOST")}
+		var chat := _bridge_data(res)
+		chat["ok"] = true
+		return chat
 	if jwt == "" or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking for chat access"}
 	var gen := _login_gen
@@ -606,6 +652,8 @@ func request_chat_token() -> Dictionary:
 ## Use it with await. The reply is the service's body, {"ok": true, "merged_guest": {"status", "guest_id"} | null},
 ## or {"ok": false, "error": "text"}. status is done, pending, skipped or none: poll again while it is pending.
 func merge_status() -> Dictionary:
+	if OS.get_name() == "Web":
+		return {"ok": false, "error": "NOT_SUPPORTED"}
 	if jwt == "" or not _valid_uid(game_uid) or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking about a guest merge"}
 	var gen := _login_gen
@@ -658,6 +706,9 @@ func _tick_playtime(delta: float) -> void:
 ## ticket is the hex string from Steamworks GetAuthTicketForWebApi. The identity
 ## must be the ticket secret configured on the listing. This does not link Steamworks.
 func sign_in_with_steam_ticket(ticket: String) -> void:
+	if OS.get_name() == "Web":
+		steam_sign_in_failed.emit("NOT_SUPPORTED")
+		return
 	if not _valid_uid(game_uid):
 		steam_sign_in_failed.emit("blazium/game/game_uid must be the project UUID")
 		return
@@ -692,6 +743,13 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 
 ## Files an in-game bug. Uses the Steam session when one is stored, otherwise the Blazium login.
 func report_bug(message: String, client_version: String = "", os_name: String = "", arch: String = "", log_text: String = "", screenshot_path: String = "", build_id: String = "") -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("bugs.report", {"message": message, "log": log_text, "client_version": client_version, "engine": "godot", "build_id": build_id})
+		if not bool(res.get("ok", false)):
+			bug_report_failed.emit(_bridge_error(res, "Bug report failed"))
+		else:
+			bug_reported.emit(str(_bridge_data(res).get("bug_uid", "")))
+		return
 	var token := steam_token if steam_token != "" else jwt
 	if token == "" or not _valid_uid(game_uid):
 		bug_report_failed.emit("Sign in before reporting a bug")
@@ -736,9 +794,23 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 	http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs", headers, HTTPClient.METHOD_POST, body)
 
 func bug_notices() -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("bugs.notices", {})
+		if not bool(res.get("ok", false)):
+			bug_notices_failed.emit(_bridge_error(res, "Bug notices were refused"))
+		else:
+			bug_notices_ready.emit(_bridge_data(res))
+		return
 	_bug_notice("GET", "")
 
 func ack_bug_notices(uids: Array) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("bugs.ack", {"uids": uids})
+		if not bool(res.get("ok", false)):
+			bug_notices_failed.emit(_bridge_error(res, "Bug notices were refused"))
+		else:
+			bug_notices_ready.emit(_bridge_data(res))
+		return
 	_bug_notice("POST", JSON.stringify({"uids": uids}))
 
 func _bug_notice(method: String, raw_body: String) -> void:
@@ -803,6 +875,13 @@ func _redact_log(text: String) -> String:
 
 ## Answers whether this session owns an edition (sku slug or kind) and, optionally, a second listing used as DLC.
 func ownership(edition: String = "", listing_uid: String = "") -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("player.ownership", {"edition": edition, "listing": listing_uid})
+		if not bool(res.get("ok", false)):
+			ownership_failed.emit(_bridge_error(res, "Ownership check failed"))
+		else:
+			ownership_ready.emit(_bridge_data(res))
+		return
 	if jwt == "" or not _valid_uid(game_uid):
 		ownership_failed.emit("Sign in before asking about ownership")
 		return
@@ -826,6 +905,13 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 
 ## Reads this player's unlocked achievements and stat values.
 func progress() -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("player.progress", {})
+		if not bool(res.get("ok", false)):
+			progress_failed.emit(_bridge_error(res, "Progress read failed"))
+		else:
+			progress_ready.emit(_bridge_data(res))
+		return
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before reading progress")
 		return
@@ -844,6 +930,13 @@ func progress() -> void:
 
 ## Sets this player's status when presence_writers includes client. A lobby signature is not sent.
 func set_presence(status: String) -> void:
+	if OS.get_name() == "Web":
+		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
+		if bridge != null and bridge.has_method("call_service"):
+			bridge.call_service("social.setPresence", {"status": status})
+		else:
+			progress_failed.emit("NO_HOST")
+		return
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before setting presence")
 		return
@@ -878,10 +971,24 @@ func set_presence(status: String) -> void:
 
 ## Reads the newest stable patch note this player has not acknowledged.
 func patch_notices() -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("patches.notices", {})
+		if not bool(res.get("ok", false)):
+			patch_notices_failed.emit(_bridge_error(res, "Patch notes were refused"))
+		else:
+			patch_notices_ready.emit(_bridge_data(res))
+		return
 	_patch("GET", "")
 
 ## Acknowledges patch note uids returned by patch_notices.
 func ack_patch_notices(uids: Array) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("patches.ack", {"uids": uids})
+		if not bool(res.get("ok", false)):
+			patch_notices_failed.emit(_bridge_error(res, "Patch notes were refused"))
+		else:
+			patch_notices_ready.emit(_bridge_data(res))
+		return
 	_patch("POST", JSON.stringify({"uids": uids}))
 
 func _patch(method: String, raw_body: String) -> void:
@@ -905,18 +1012,37 @@ func _patch(method: String, raw_body: String) -> void:
 	http.request(_api() + "/games/" + game_uid.uri_encode() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], verb, raw_body)
 
 func transfer_item(item_ids: Array, direction: String, request_id: String, itemdef_id: int = 0, count: int = 0) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("player.transfer", {"item_ids": item_ids, "direction": direction, "request_id": request_id, "itemdef_id": itemdef_id, "count": count})
+		if not bool(res.get("ok", false)):
+			item_failed.emit(_bridge_error(res, "The item action was refused"))
+		else:
+			item_completed.emit(_bridge_data(res))
+		return
 	_item("/private/items/transfer", {"game_id": game_uid, "item_ids": item_ids, "itemdef_id": itemdef_id, "count": count, "direction": direction, "request_id": request_id})
 
 func socket_item(_parent_id: String, _child_id: String, _index: int, _request_id: String) -> void:
+	if OS.get_name() == "Web":
+		item_failed.emit("NOT_SUPPORTED")
+		return
 	item_failed.emit("Only the game owner, an accepted admin, or a mint key can socket items")
 
 func unsocket_item(_child_id: String, _request_id: String) -> void:
+	if OS.get_name() == "Web":
+		item_failed.emit("NOT_SUPPORTED")
+		return
 	item_failed.emit("Only the game owner, an accepted admin, or a mint key can unsocket items")
 
 func set_item_stats(_item_id: String, _stats: Dictionary, _request_id: String) -> void:
+	if OS.get_name() == "Web":
+		item_failed.emit("NOT_SUPPORTED")
+		return
 	item_failed.emit("Only the game owner, an accepted admin, or a mint key can set item stats")
 
 func use_item(_item_id: String, _request_id: String) -> void:
+	if OS.get_name() == "Web":
+		item_failed.emit("NOT_SUPPORTED")
+		return
 	item_failed.emit("Only the game owner, an accepted admin, or a mint key can use items")
 
 func _item(path: String, body: Dictionary) -> void:
@@ -937,14 +1063,40 @@ func _item(path: String, body: Dictionary) -> void:
 	http.request(_api() + path, ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
 func unlock_achievement(slug: String) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("player.achievement", {"slug": slug})
+		if not bool(res.get("ok", false)):
+			progress_failed.emit(_bridge_error(res, "Progress was refused"))
+		else:
+			progress_recorded.emit(_bridge_data(res))
+		return
 	_progress({"game_id": game_uid, "kind": "achievement", "slug": slug})
 
 func set_stat(slug: String, value: int) -> void:
+	if OS.get_name() == "Web":
+		var res: Dictionary = await _bridge_call("player.stat", {"slug": slug, "value": value})
+		if not bool(res.get("ok", false)):
+			progress_failed.emit(_bridge_error(res, "Progress was refused"))
+		else:
+			progress_recorded.emit(_bridge_data(res))
+		return
 	_progress({"game_id": game_uid, "kind": "stat", "slug": slug, "value": value})
 
 ## Records one custom event for the signed-in player. The event must be registered for the game
 ## (set_funnels) with the client writer. fields is at most 4 KiB of JSON.
 func record_event(event_name: String, fields: Dictionary = {}, build_id: String = "") -> void:
+	if OS.get_name() == "Web":
+		var body := {"event": event_name, "device_uid": device_uid()}
+		if not fields.is_empty():
+			body["fields"] = fields
+		if build_id != "":
+			body["build_id"] = build_id
+		var res: Dictionary = await _bridge_call("player.event", body)
+		if not bool(res.get("ok", false)):
+			progress_failed.emit(_bridge_error(res, "Progress was refused"))
+		else:
+			progress_recorded.emit(_bridge_data(res))
+		return
 	var body := {"game_id": game_uid, "kind": "event", "event": event_name, "device_uid": device_uid()}
 	if not fields.is_empty():
 		body["fields"] = fields
@@ -970,6 +1122,20 @@ func queue_event(event_name: String, fields: Dictionary = {}, build_id: String =
 ## not be sent stays queued for the next flush, unless the sign-in changed meanwhile: the batch belongs
 ## to the player who queued it and is never sent with a later login.
 func flush_events() -> void:
+	if OS.get_name() == "Web":
+		if _event_queue.is_empty() or _event_flushing:
+			return
+		var web_batch: Array = _event_queue.slice(0, 100)
+		_event_queue = _event_queue.slice(web_batch.size())
+		_event_flushing = true
+		var web_request := "%s-%d-%d" % [device_uid(), Time.get_unix_time_from_system(), randi()]
+		var web_res: Dictionary = await _bridge_call("player.events", {"events": web_batch, "request_id": web_request})
+		_event_flushing = false
+		if not bool(web_res.get("ok", false)):
+			progress_failed.emit(_bridge_error(web_res, "Progress was refused"))
+		else:
+			events_flushed.emit(web_batch.size())
+		return
 	if _event_queue.is_empty() or _event_flushing or jwt == "" or not _valid_uid(game_uid):
 		return
 	var batch: Array = _event_queue.slice(0, 100)
@@ -1036,6 +1202,19 @@ func record_standard_events(build_id: String, _device: String = "", event_name: 
 ## Sends up to 100 standard launch events (session_start, boot_ok, first_input, session_end, quit) in one
 ## request. anonymous marks a player who is not signed in. A crash goes through the crash reporter.
 func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
+	if OS.get_name() == "Web":
+		if event_names.is_empty() or event_names.size() > 100:
+			progress_failed.emit("Send 1 to 100 launch events with the build id")
+			return
+		var web_events: Array = []
+		for name in event_names:
+			web_events.append({"event": str(name), "build_id": build_id, "device_uid": device_uid(), "anonymous": anonymous})
+		var res: Dictionary = await _bridge_call("player.events", {"events": web_events, "request_id": "%s-%d" % [device_uid(), Time.get_unix_time_from_system()]})
+		if not bool(res.get("ok", false)):
+			progress_failed.emit(_bridge_error(res, "Launch events were refused"))
+		else:
+			progress_recorded.emit({"standard": true, "count": web_events.size()})
+		return
 	if not _valid_uid(game_uid) or build_id == "" or event_names.is_empty() or event_names.size() > 100:
 		progress_failed.emit("Send 1 to 100 launch events with the build id")
 		return
@@ -1061,6 +1240,11 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 ## Applies a scripted-lobby presence notification. Ignored unless presence_writers includes scripted_lobby.
 ## The lobby host signs the notice. A caller cannot claim the scripted_lobby writer without that signature.
 func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0, notice_sig: String = "") -> void:
+	if OS.get_name() == "Web":
+		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
+		if bridge != null and bridge.has_method("call_service"):
+			bridge.call_service("social.setPresence", {"status": status, "lobby_id": lobby_id})
+		return
 	if jwt == "" or not _valid_uid(game_uid) or notice_sig == "":
 		return
 	var token := jwt
@@ -1094,22 +1278,33 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 	http.request(_api() + "/private/games/" + game.uri_encode() + "/ownership", ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 func server_unlock_achievement(server_key: String, user_uid: String, slug: String) -> void:
+	if OS.get_name() == "Web":
+		progress_failed.emit("NOT_SUPPORTED")
+		return
 	if not OS.has_feature("dedicated_server"):
 		return
 	_server_progress(server_key, {"user_uid": user_uid, "kind": "achievement", "slug": slug, "event": ""})
 
 func server_set_stat(server_key: String, user_uid: String, slug: String, value: int) -> void:
+	if OS.get_name() == "Web":
+		progress_failed.emit("NOT_SUPPORTED")
+		return
 	if not OS.has_feature("dedicated_server"):
 		return
 	_server_progress(server_key, {"user_uid": user_uid, "kind": "stat", "slug": slug, "event": "", "value": value})
 
 func server_record_event(server_key: String, user_uid: String, event_name: String) -> void:
+	if OS.get_name() == "Web":
+		progress_failed.emit("NOT_SUPPORTED")
+		return
 	if not OS.has_feature("dedicated_server"):
 		return
 	_server_progress(server_key, {"user_uid": user_uid, "kind": "event", "slug": "", "event": event_name})
 
 ## Reads one owner's unlocks and stats with a game or private server key.
 func server_progress(server_key: String, user_uid: String) -> Dictionary:
+	if OS.get_name() == "Web":
+		return {"ok": false, "error": "NOT_SUPPORTED"}
 	if not OS.has_feature("dedicated_server"):
 		return {"ok": false, "error": "Server progress is only available on a dedicated server"}
 	if server_key == "" or not _valid_uid(user_uid):
@@ -1195,6 +1390,8 @@ func request_scoped_token(audience: String) -> Dictionary:
 	var want := audience.strip_edges().to_lower()
 	if want != "sapi" and want != "lobby" and want != "server":
 		return _token_failure("bad_audience", "audience must be sapi, lobby or server")
+	if OS.get_name() == "Web" and want == "server":
+		return _token_failure("bad_audience", "a browser game asks for sapi or lobby")
 	var held = _scoped_tokens.get(want, null)
 	if typeof(held) == TYPE_DICTIONARY and Time.get_ticks_msec() < int(held.get("until", 0)):
 		return held["reply"].duplicate()
