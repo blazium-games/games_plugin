@@ -6,9 +6,15 @@ Godot addon for [Blazium Games](https://blazium.games), a game publishing platfo
 
 Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id.
 
-`server_progress` is the only call that uses `await`. Every other call returns through a signal. `record_standard_events` posts six launch events in one request with zero times. It is not a hook for each of those moments. `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
+`server_progress` is the only call that uses `await`. Every other call returns through a signal. Use `record_standard_events` once per launch milestone. `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
 
 The long guide is [Engines](https://docs.blazium.games/docs/engines).
+
+## Optional launch statistics
+
+After the player opts in, call `record_standard_events(build_id)` on launch and `record_standard_batch(build_id, ["boot_ok"])` on the first completed frame. When leaving the game, call `record_standard_batch(build_id, ["session_end", "quit"])`. Times default to the elapsed process time. To supply a measured duration use a dictionary such as `{"event": "session_end", "seconds": 42}`. Crash reporting is separate.
+
+The plugin saves these milestones under `user://`. It retries previous launches on startup, sends once 50 events are queued or 30 seconds have passed, and stores up to 5 MiB for seven days. Each request contains up to 100 events and 256 KiB. Failed sends back off with a random delay. When the service accepts part of a batch, `progress_recorded` includes the accepted count and the rejected indexes. Use `flush_standard_events()` for an immediate asynchronous send. Call `clear_standard_events()` and stop recording if the player withdraws consent.
 
 ## Scripted API
 

@@ -106,6 +106,9 @@ var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
 var _device_uid := ""
+const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
+var _launch := LaunchQueue.new()
+var _launch_http: HTTPRequest
 ## The guest Scripted API token request_scoped_token("sapi") last returned, sent once with the next
 ## sign-in so the guest's progress follows the player. It is a secret: never logged, saved or emitted.
 ## It outlives forget_scoped_tokens (start_login clears the cache first) and is dropped when a login completes.
@@ -127,6 +130,8 @@ func _ready() -> void:
 ## Ends everything the previous account opened through the other nodes. Runs before anything else in
 ## logout, start_login and restore, so a lobby or relay list cannot outlive the login it was made with.
 func _end_account_session() -> void:
+	if OS.get_name() == "Web":
+		clear_standard_events()
 	session_epoch += 1
 	forget_scoped_tokens()
 	_event_queue.clear()
@@ -233,6 +238,7 @@ func _process(delta: float) -> void:
 	_tick_playtime(delta)
 	_tick_refresh(delta)
 	_tick_events(delta)
+	_tick_launch_events()
 	if _socket == null:
 		return
 	_socket.poll()
@@ -472,6 +478,10 @@ func logout() -> void:
 
 ## Starts a new login generation: replies to calls made under the previous login are ignored.
 func _new_login_session() -> void:
+	# A public request contains no bearer token. Let its response finish,
+	# but reserve the old queue and callbacks for that sign-in alone.
+	_launch_http = null
+	_launch = LaunchQueue.new()
 	_login_gen += 1
 	_refreshing = false
 	_refresh_clock = 0.0
@@ -1194,48 +1204,139 @@ func device_uid() -> String:
 		cfg.save(DEVICE_FILE)
 	return _device_uid
 
-## Sends one named launch event. A crash is not part of a launch. The device is always device_uid();
-## the second argument is kept so older calls still work.
+## Queues one launch event. The device argument is retained for old callers.
 func record_standard_events(build_id: String, _device: String = "", event_name: String = "session_start") -> void:
 	record_standard_batch(build_id, [event_name])
 
-## Sends up to 100 standard launch events (session_start, boot_ok, first_input, session_end, quit) in one
-## request. anonymous marks a player who is not signed in. A crash goes through the crash reporter.
+## Record launch milestones only after the player has chosen to participate.
+## String entries use elapsed process time. Dictionaries can override ms or seconds.
 func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
-	if OS.get_name() == "Web":
-		if event_names.is_empty() or event_names.size() > 100:
-			progress_failed.emit("Send 1 to 100 launch events with the build id")
-			return
-		var web_events: Array = []
-		for name in event_names:
-			web_events.append({"event": str(name), "build_id": build_id, "device_uid": device_uid(), "anonymous": anonymous})
-		var res: Dictionary = await _bridge_call("player.events", {"events": web_events, "request_id": "%s-%d" % [device_uid(), Time.get_unix_time_from_system()]})
-		if not bool(res.get("ok", false)):
-			progress_failed.emit(_bridge_error(res, "Launch events were refused"))
-		else:
-			progress_recorded.emit({"standard": true, "count": web_events.size()})
-		return
-	if not _valid_uid(game_uid) or build_id == "" or event_names.is_empty() or event_names.size() > 100:
-		progress_failed.emit("Send 1 to 100 launch events with the build id")
+	if not _valid_uid(game_uid) or build_id.strip_edges() == "" or build_id.length() > 128 or "\n" in build_id or "\r" in build_id or event_names.is_empty() or event_names.size() > 100:
+		progress_failed.emit("Send 1 to 100 launch events with the build ID")
 		return
 	var events: Array = []
-	for name in event_names:
-		var event_name := str(name)
-		if event_name == "" or event_name == "crash":
-			progress_failed.emit("Name the launch event. A crash is not a launch event")
+	for entry in event_names:
+		var info: Dictionary = entry if typeof(entry) == TYPE_DICTIONARY else {"event": str(entry)}
+		var kind := str(info.get("event", ""))
+		if kind not in ["session_start", "boot_ok", "first_input", "session_end", "quit"]:
+			progress_failed.emit("Choose a launch event. Use the crash reporter for crashes.")
 			return
-		events.append({"event": event_name, "device_uid": device_uid(), "anonymous": anonymous or jwt == ""})
+		var record := {"event": kind, "build_id": build_id, "anonymous": anonymous or jwt == ""}
+		if kind == "session_end":
+			record["seconds"] = clampi(int(info.get("seconds", Time.get_ticks_msec() / 1000)), 0, 86400)
+		elif kind in ["boot_ok", "first_input"]:
+			record["ms"] = clampi(int(info.get("ms", Time.get_ticks_msec())), 0, 600000)
+		events.append(record)
+	if not _open_launch_queue() or not _launch.append(events):
+		progress_failed.emit("Could not save the launch events on this device")
+		return
+	if _launch.ready():
+		flush_standard_events()
+
+func _open_launch_queue() -> bool:
+	if not _valid_uid(game_uid):
+		return false
+	# A signed-in player's pending rows must never be sent under another login.
+	# Use a non-secret subject, never the token, for a local file partition.
+	var subject := user_id
+	if subject == "" and jwt != "":
+		var parts := jwt.split(".")
+		if parts.size() == 3:
+			var payload := parts[1].replace("-", "+").replace("_", "/")
+			while payload.length() % 4 != 0:
+				payload += "="
+			var claims = JSON.parse_string(Marshalls.base64_to_raw(payload).get_string_from_utf8())
+			if typeof(claims) == TYPE_DICTIONARY:
+				subject = str(claims.get("sub", claims.get("user_uid", "")))
+		if subject == "":
+			subject = _launch.session
+	var partition := game_uid + "|" + subject
+	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
+		_cancel_launch_request()
+	return _launch.open_queue(partition)
+
+func _current_launch_request(owner: Array) -> bool:
+	if owner == [_login_gen, session_epoch, game_uid, _launch]:
+		return true
+	if owner[3] == _launch:
+		_cancel_launch_request()
+	return false
+
+func _tick_launch_events() -> void:
+	if game_uid == "" or (_launch.path == "" and not _open_launch_queue()):
+		return
+	if _launch.ready():
+		flush_standard_events()
+
+func _finish_launch_batch(batch: Array, reply: Dictionary) -> void:
+	if not _launch.acknowledge(batch, reply):
+		_launch.retry()
+		progress_failed.emit("Launch events are queued and will be retried")
+		return
+	progress_recorded.emit({"standard": true, "count": int(reply["count"]), "event": batch[0]["event"], "rejected": reply["rejected"]})
+
+## Begin a non-blocking send now. New events stay queued during the request.
+func flush_standard_events() -> void:
+	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
+		return
+	var snapshot: Dictionary = _launch.snapshot(device_uid() if jwt != "" else "")
+	if snapshot.is_empty():
+		return
+	var batch: Array = snapshot["events"]
+	var owner := [_login_gen, session_epoch, game_uid, _launch]
+	if OS.get_name() == "Web":
+		# Keep browser traffic in the play-page bridge. Older hosts return an
+		# atomic success instead of a partial response for player.events.
+		var result := await _bridge_call("player.events", {"events": batch, "partial": true, "request_id": batch[0]["event_id"]})
+		if not _current_launch_request(owner):
+			return
+		var reply := {}
+		if bool(result.get("ok", false)):
+			reply = _bridge_data(result)
+			if reply.has("rejected"):
+				reply["ok"] = true
+			else:
+				reply = {"ok": true, "count": batch.size(), "rejected": []}
+		_finish_launch_batch(batch, reply)
+		return
 	var http := HTTPRequest.new()
+	_launch_http = http
+	http.timeout = 15.0
+	http.max_redirects = 0
+	http.body_size_limit = 65536
 	add_child(http)
-	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
-		if code < 200 or code >= 300:
-			progress_failed.emit(_error_text(_data(raw), "Launch events were refused"))
-		else:
-			progress_recorded.emit({"standard": true, "count": events.size(), "event": str(event_names[0])})
+	http.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		http.queue_free()
-	))
-	http.request(_api() + "/public/events", ["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + build_id], HTTPClient.METHOD_POST, JSON.stringify({"events": events}))
+		if _launch_http == http:
+			_launch_http = null
+		if not _current_launch_request(owner):
+			return
+		var reply := {}
+		if result == HTTPRequest.RESULT_SUCCESS and code == 202:
+			var parser := JSON.new()
+			if parser.parse(raw.get_string_from_utf8()) == OK and typeof(parser.data) == TYPE_DICTIONARY:
+				reply = parser.data
+		_finish_launch_batch(batch, reply)
+	)
+	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
+	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:
+		http.queue_free()
+		_finish_launch_batch(batch, {})
+
+## Stop queued delivery and remove this player's local launch events.
+func clear_standard_events() -> bool:
+	if not _open_launch_queue():
+		return false
+	var previous := _launch.path
+	_cancel_launch_request()
+	return not FileAccess.file_exists(previous) or DirAccess.remove_absolute(previous) == OK
+
+func _cancel_launch_request() -> void:
+	if is_instance_valid(_launch_http):
+		_launch_http.cancel_request()
+		_launch_http.queue_free()
+	_launch_http = null
+	_launch = LaunchQueue.new()
 
 ## Applies a scripted-lobby presence notification. Ignored unless presence_writers includes scripted_lobby.
 ## The lobby host signs the notice. A caller cannot claim the scripted_lobby writer without that signature.
