@@ -1227,7 +1227,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		elif kind in ["boot_ok", "first_input"]:
 			record["ms"] = clampi(int(info.get("ms", Time.get_ticks_msec())), 0, 600000)
 		events.append(record)
-	if not _open_launch_queue() or not _launch.append(events):
+	if not _open_launch_queue() or not _launch.append(events, OS.get_name() == "Web"):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
 	if _launch.ready():

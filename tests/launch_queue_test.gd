@@ -15,6 +15,20 @@ func _check(ok: bool, what: String) -> void:
 func _initialize() -> void:
 	_check(Queue.valid_build_id("0.9.83+test-release") and Queue.valid_build_id("a".repeat(64)), "registered build formats")
 	_check(not Queue.valid_build_id("bad\n") and not Queue.valid_build_id("a".repeat(65)) and not Queue.valid_build_id("a b"), "reject unsupported header values")
+	var web_queue := Queue.new()
+	_check(web_queue.open_queue("web-launch-" + web_queue.session), "Web play queue")
+	var previous: Array = []
+	for i in 50:
+		previous.append({"event":"quit", "build_id":"old", "anonymous":true})
+	_check(web_queue.append(previous, true), "queue earlier release offline")
+	_check(web_queue.append([{"event":"session_start", "build_id":"new", "anonymous":true}], true), "new Web release")
+	var current: Array = web_queue.snapshot("", true)["events"]
+	_check(current.size() == 1 and current[0]["build_id"] == "new", "older Web rows cannot block this build")
+	_check(web_queue.acknowledge(current, {"ok":true, "count":1, "rejected":[]}), "new Web acknowledgement")
+	_check(web_queue.pending.size() == 50 and web_queue.snapshot("", true).is_empty() and not web_queue.ready(), "old rows retained without a busy loop")
+	_check(web_queue.append([{"event":"session_start", "build_id":"old", "anonymous":true}], true), "earlier release played again")
+	_check(web_queue.snapshot("", true)["events"].size() == 51, "resume original Web build")
+	DirAccess.remove_absolute(web_queue.path)
 	var q := Queue.new()
 	var owner := "launch-queue-test-" + q.session
 	_check(q.open_queue(owner), "new queue")

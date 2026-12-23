@@ -17,6 +17,8 @@ var attempts := 0
 var session := Crypto.new().generate_random_bytes(16).hex_encode()
 var _jitter := RandomNumberGenerator.new()
 var _bytes := 0
+var _web_build := ""
+var _waiting_for_web_build := false
 
 static var _build_pattern := RegEx.create_from_string("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z")
 
@@ -57,6 +59,8 @@ func open_queue(game_uid: String) -> bool:
 	if path == target:
 		return true
 	pending.clear()
+	_web_build = ""
+	_waiting_for_web_build = false
 	_bytes = 0
 	busy = false
 	attempts = 0
@@ -101,7 +105,7 @@ func _replace(rows: Array) -> bool:
 	_bytes = total
 	return true
 
-func append(rows: Array) -> bool:
+func append(rows: Array, web: bool = false) -> bool:
 	var now := int(Time.get_unix_time_from_system())
 	var total := _bytes
 	for row in rows:
@@ -130,11 +134,18 @@ func append(rows: Array) -> bool:
 		path = ""
 		return false
 	_bytes = total
+	if web and not rows.is_empty():
+		var active := str(rows[0]["build_id"])
+		if _web_build != active and not pending.is_empty():
+			attempts = 0
+			next_send = 0
+		_web_build = active
+		_waiting_for_web_build = false
 	pending.append_array(rows)
 	return true
 
 func ready() -> bool:
-	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (attempts == 0 and pending.size() >= 50))
+	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (not _waiting_for_web_build and attempts == 0 and pending.size() >= 50))
 
 func snapshot(device: String, web: bool = false) -> Dictionary:
 	if busy or pending.is_empty():
@@ -143,11 +154,17 @@ func snapshot(device: String, web: bool = false) -> Dictionary:
 	if not _eligible(pending[0], now):
 		if not _replace(pending.filter(func(row): return _eligible(row, now))) or pending.is_empty():
 			return {}
-	var build := str(pending[0]["build_id"])
+	# The play host accepts only its pinned release. Preserve older Web
+	# launches under their original build until it is played again or expires.
+	var build := _web_build if web and _web_build != "" else str(pending[0]["build_id"])
 	var batch: Array = []
 	var size := 26
 	for item in pending:
-		if batch.size() >= 100 or str(item["build_id"]) != build:
+		if batch.size() >= 100:
+			break
+		if str(item["build_id"]) != build:
+			if web:
+				continue
 			break
 		var copy: Dictionary = item.duplicate()
 		if web:
@@ -160,6 +177,9 @@ func snapshot(device: String, web: bool = false) -> Dictionary:
 		size += row_bytes
 		batch.append(copy)
 	if batch.is_empty():
+		if web:
+			_waiting_for_web_build = true
+			next_send = Time.get_ticks_msec() + INTERVAL_MS
 		return {}
 	busy = true
 	return {"partial": true, "events": batch}
