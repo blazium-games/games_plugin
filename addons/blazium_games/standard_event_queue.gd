@@ -4,6 +4,8 @@ extends RefCounted
 
 const BYTE_LIMIT := 5 * 1024 * 1024
 const BATCH_LIMIT := 256 * 1024
+# The authenticated play relay adds its own envelope under a 64 KiB cap.
+const WEB_BATCH_LIMIT := 48 * 1024
 const MAX_AGE := 7 * 24 * 3600
 const INTERVAL_MS := 30000
 
@@ -15,6 +17,11 @@ var attempts := 0
 var session := Crypto.new().generate_random_bytes(16).hex_encode()
 var _jitter := RandomNumberGenerator.new()
 var _bytes := 0
+
+static var _build_pattern := RegEx.create_from_string("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z")
+
+static func valid_build_id(value: Variant) -> bool:
+	return typeof(value) == TYPE_STRING and _build_pattern.search(value) != null
 
 func _line_bytes(row: Dictionary) -> int:
 	return JSON.stringify(row).to_utf8_buffer().size() + 1
@@ -30,7 +37,7 @@ func _eligible(row: Dictionary, now: int) -> bool:
 		if typeof(value) != TYPE_STRING or value.length() != 32 or not value.is_valid_hex_number(false):
 			return false
 	var build: Variant = row.get("build_id")
-	if typeof(build) != TYPE_STRING or build.strip_edges() == "" or build.length() > 128 or "\n" in build or "\r" in build:
+	if not valid_build_id(build):
 		return false
 	if typeof(row.get("anonymous")) != TYPE_BOOL or typeof(row.get("event")) != TYPE_STRING:
 		return false
@@ -129,7 +136,7 @@ func append(rows: Array) -> bool:
 func ready() -> bool:
 	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (attempts == 0 and pending.size() >= 50))
 
-func snapshot(device: String) -> Dictionary:
+func snapshot(device: String, web: bool = false) -> Dictionary:
 	if busy or pending.is_empty():
 		return {}
 	var now := int(Time.get_unix_time_from_system())
@@ -143,10 +150,12 @@ func snapshot(device: String) -> Dictionary:
 		if batch.size() >= 100 or str(item["build_id"]) != build:
 			break
 		var copy: Dictionary = item.duplicate()
-		if not bool(copy.get("anonymous", true)) and device != "":
+		if web:
+			copy["anonymous"] = true
+		elif not bool(copy.get("anonymous", true)) and device != "":
 			copy["device_uid"] = device
 		var row_bytes := _line_bytes(copy)
-		if size + row_bytes > BATCH_LIMIT:
+		if size + row_bytes > (WEB_BATCH_LIMIT if web else BATCH_LIMIT):
 			break
 		size += row_bytes
 		batch.append(copy)
@@ -154,6 +163,9 @@ func snapshot(device: String) -> Dictionary:
 		return {}
 	busy = true
 	return {"partial": true, "events": batch}
+
+static func bridge_request(batch: Array) -> Dictionary:
+	return {"launch_batch": true, "events": batch, "build_id": batch[0]["build_id"], "partial": true}
 
 func retry() -> void:
 	busy = false

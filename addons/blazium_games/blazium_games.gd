@@ -1211,7 +1211,7 @@ func record_standard_events(build_id: String, _device: String = "", event_name: 
 ## Record launch milestones only after the player has chosen to participate.
 ## String entries use elapsed process time. Dictionaries can override ms or seconds.
 func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
-	if not _valid_uid(game_uid) or build_id.strip_edges() == "" or build_id.length() > 128 or "\n" in build_id or "\r" in build_id or event_names.is_empty() or event_names.size() > 100:
+	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(build_id) or event_names.is_empty() or event_names.size() > 100:
 		progress_failed.emit("Send 1 to 100 launch events with the build ID")
 		return
 	var events: Array = []
@@ -1279,24 +1279,19 @@ func _finish_launch_batch(batch: Array, reply: Dictionary) -> void:
 func flush_standard_events() -> void:
 	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return
-	var snapshot: Dictionary = _launch.snapshot(device_uid() if jwt != "" else "")
+	var web := OS.get_name() == "Web"
+	var snapshot: Dictionary = _launch.snapshot(device_uid() if not web and jwt != "" else "", web)
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
 	var owner := [_login_gen, session_epoch, game_uid, _launch]
-	if OS.get_name() == "Web":
-		# Keep browser traffic in the play-page bridge. Older hosts return an
-		# atomic success instead of a partial response for player.events.
-		var result := await _bridge_call("player.events", {"events": batch, "partial": true, "request_id": batch[0]["event_id"]})
+	if web:
+		# Stay on the signed play origin. The launch marker keeps these
+		# anonymous rows separate from custom progress mutations.
+		var result := await _bridge_call("player.events", LaunchQueue.bridge_request(batch))
 		if not _current_launch_request(owner):
 			return
-		var reply := {}
-		if bool(result.get("ok", false)):
-			reply = _bridge_data(result)
-			if reply.has("rejected"):
-				reply["ok"] = true
-			else:
-				reply = {"ok": true, "count": batch.size(), "rejected": []}
+		var reply := _bridge_data(result) if bool(result.get("ok", false)) else {}
 		_finish_launch_batch(batch, reply)
 		return
 	var http := HTTPRequest.new()

@@ -13,6 +13,8 @@ func _check(ok: bool, what: String) -> void:
 		printerr("FAIL: " + what)
 
 func _initialize() -> void:
+	_check(Queue.valid_build_id("0.9.83+test-release") and Queue.valid_build_id("a".repeat(64)), "registered build formats")
+	_check(not Queue.valid_build_id("bad\n") and not Queue.valid_build_id("a".repeat(65)) and not Queue.valid_build_id("a b"), "reject unsupported header values")
 	var q := Queue.new()
 	var owner := "launch-queue-test-" + q.session
 	_check(q.open_queue(owner), "new queue")
@@ -47,14 +49,20 @@ func _initialize() -> void:
 	var fresh := Queue.new()
 	_check(fresh.open_queue(owner) and fresh.pending.is_empty(), "seven-day expiration and damaged file")
 	var many: Array = []
-	for i in 13800:
-		many.append({"event":"first_input", "build_id": "é".repeat(128), "anonymous": false, "ms": i})
+	for i in 23500:
+		many.append({"event":"first_input", "build_id": "v".repeat(64), "anonymous": false, "ms": i})
 	_check(fresh.append(many.slice(0, 6000)), "first multi-byte rows")
 	_check(fresh.append(many.slice(6000)), "last multi-byte rows")
 	var file := FileAccess.open(fresh.path, FileAccess.READ)
 	_check(file.get_length() <= Queue.BYTE_LIMIT, "5 MiB cap")
 	file.close()
-	_check(fresh.pending[0]["ms"] > 0 and fresh.pending.size() < 13800 and fresh.pending[-1]["ms"] == 13799, "oldest first")
+	_check(fresh.pending[0]["ms"] > 0 and fresh.pending.size() < 23500 and fresh.pending[-1]["ms"] == 23499, "oldest first")
+	var web := fresh.snapshot("never-on-web", true)
+	var bridge := Queue.bridge_request(web["events"])
+	_check(bridge["launch_batch"] and bridge["partial"] and bridge["build_id"] == "v".repeat(64), "Web launch relay")
+	_check(bridge["events"][0]["anonymous"] and not bridge["events"][0].has("device_uid") and not fresh.pending[0]["anonymous"], "anonymous Web snapshot")
+	_check(JSON.stringify(bridge).to_utf8_buffer().size() < 65536, "Web envelope limit")
+	fresh.retry()
 	var payload := fresh.snapshot("é".repeat(49000))
 	_check(payload["events"].size() == 2 and JSON.stringify(payload).to_utf8_buffer().size() <= Queue.BATCH_LIMIT, "UTF-8 byte limit")
 	DirAccess.remove_absolute(fresh.path)
