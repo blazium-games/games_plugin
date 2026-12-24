@@ -107,7 +107,7 @@ func _run():
 	await _stale_unauthorized("playtime_401", "/playtime", "", _start_playtime, "restore")
 	await _stale_unauthorized("set_presence_401", "/ownership", "progress_failed", func(g): g.set_presence("away"), "restore")
 	await _stale_unauthorized("apply_lobby_presence_401", "/ownership", "", func(g): g.apply_lobby_presence("away", "lobby-a", 1, "notice-placeholder"), "restore")
-	await _stale_unauthorized("standard_events_401", "/public/events", "progress_failed", func(g): g.record_standard_events("build-a"), "restore")
+	await _stale_unauthorized("standard_events_401", "/public/events", "progress_failed", _start_launch, "restore")
 	await _stale_unauthorized("bug_notices_steam_401", "/bugs/notices", "bug_notices_failed", func(g): g.bug_notices(), "restore", true)
 	await _stale_unauthorized("ownership_device_sign_in_401", "/ownership", "ownership_failed", func(g): g.ownership(), "device")
 
@@ -122,6 +122,10 @@ func _run():
 	else:
 		print("account reply generation failures: %d" % failures)
 	return 1 if failures > 0 else 0
+
+func _start_launch(g) -> void:
+	g.record_standard_events("build-a")
+	g.flush_standard_events()
 
 func _start_flush(g) -> void:
 	g.queue_event("event-a", {"from": "a"})
@@ -145,6 +149,9 @@ func _sign_in_restore(games, token: String) -> bool:
 	var failed: Array = []
 	games.login_failed.connect(func(message: String): failed.append(message))
 	games.restore_session_from(token)
+	# Each synthetic session owns a fresh queue. An interrupted prior test
+	# must not race this fixture's expected request with an offline replay.
+	games.clear_standard_events()
 	if not failed.is_empty() or games.jwt != token or not games.is_signed_in():
 		printerr("HARNESS: restore did not sign in (%s)" % [failed])
 		return false
