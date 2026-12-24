@@ -139,6 +139,7 @@ const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd"
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
+var _launch_token_retry := 0
 var _analytics := AnalyticsHelper.new()
 var _global_fields := {}
 var _config_version := ""
@@ -547,6 +548,7 @@ func _new_login_session() -> void:
 	_launch_http = null
 	_launch = LaunchQueue.new()
 	_launch.session = prev_session
+	_launch_token_retry = 0
 	_login_gen += 1
 	_refreshing = false
 	_refresh_clock = 0.0
@@ -2175,8 +2177,30 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 	if not _open_launch_queue() or not _launch.append(events, OS.get_name() == "Web"):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
-	if _launch.ready() or analytics_test_mode:
+	# A saved launch cannot prove its player in the next run, so it does not wait.
+	var booted := events.any(func(row): return row["event"] == "boot_ok") and _may_count_launches()
+	if booted or _launch.ready() or analytics_test_mode:
 		flush_standard_events()
+
+## The store counts a launch when it comes with an "events" token. Only a signed-in player who agreed to
+## analytics gets one, and only for launch events of this sign-in. Everything else is sent without it.
+func _may_count_launches() -> bool:
+	return jwt != "" and OS.get_name() != "Web" and has_consent("usage") and not _analytics_anonymous() \
+			and _launch.has_fresh() and not analytics_test_mode and _is_player_build()
+
+func _is_player_build() -> bool:
+	return not OS.has_feature("editor") and not OS.is_debug_build()
+
+func _launch_token() -> String:
+	if Time.get_ticks_msec() < _launch_token_retry:
+		return ""
+	var gen := _login_gen
+	var reply := await request_scoped_token("events")
+	if bool(reply.get("ok", false)):
+		return str(reply["token"])
+	if gen == _login_gen:
+		_launch_token_retry = Time.get_ticks_msec() + 10 * 60 * 1000
+	return ""
 
 func _open_launch_queue() -> bool:
 	if not _valid_uid(game_uid):
@@ -2186,6 +2210,7 @@ func _open_launch_queue() -> bool:
 	var partition := game_uid
 	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
 		_cancel_launch_request()
+	_launch.provable = jwt != "" and not _analytics_anonymous()
 	return _launch.open_queue(partition)
 
 func _current_launch_request(owner: Array) -> bool:
@@ -2283,11 +2308,18 @@ func flush_standard_events(keepalive: bool = false) -> void:
 	var web := OS.get_name() == "Web"
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
 	var hints := _analytics.envelope_hints(analytics_test_mode)
-	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
+	var owner := [_login_gen, session_epoch, game_uid, _launch]
+	var token := ""
+	if _may_count_launches():
+		_launch.busy = true
+		token = await _launch_token()
+		if not _current_launch_request(owner):
+			return
+		_launch.busy = false
+	var snapshot: Dictionary = _launch.snapshot(dev, web, hints, 0, token != "")
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
-	var owner := [_login_gen, session_epoch, game_uid, _launch]
 	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge():
 		# Stay on the signed play origin for Web launch milestones when hosted in the play frame.
 		var result := await _bridge_call("player.events", LaunchQueue.bridge_request(batch))
@@ -2319,6 +2351,8 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		_finish_launch_batch(batch, reply, retry_after)
 	)
 	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
+	if token != "":
+		headers.append("Authorization: Bearer " + token)
 	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:
 		http.queue_free()
 		_finish_launch_batch(batch, {})
@@ -2495,9 +2529,9 @@ func _part(body: PackedByteArray, boundary: String, name: String, value: String)
 ## origin that served it (POST /blazium/token), which proves the play session with its own cookie.
 func request_scoped_token(audience: String) -> Dictionary:
 	var want := audience.strip_edges().to_lower()
-	if want != "sapi" and want != "lobby" and want != "server":
-		return _token_failure("bad_audience", "audience must be sapi, lobby or server")
-	if OS.get_name() == "Web" and want == "server":
+	if want != "sapi" and want != "lobby" and want != "server" and want != "events":
+		return _token_failure("bad_audience", "audience must be sapi, lobby, server or events")
+	if OS.get_name() == "Web" and want in ["server", "events"]:
 		return _token_failure("bad_audience", "a browser game asks for sapi or lobby")
 	var held = _scoped_tokens.get(want, null)
 	if typeof(held) == TYPE_DICTIONARY and Time.get_ticks_msec() < int(held.get("until", 0)):

@@ -27,6 +27,11 @@ var busy := false
 var next_send := 0
 var attempts := 0
 var session := _random_hex16()
+## Launch events recorded by this queue object for the current session. Rows read back from disk are
+## never in here, because nobody knows which player they belong to.
+var fresh := {}
+## Set by the owner: a player is signed in and has agreed to analytics.
+var provable := false
 var _jitter := RandomNumberGenerator.new()
 var _bytes := 0
 var _web_build := ""
@@ -271,6 +276,9 @@ func append(rows: Array, web: bool = false) -> bool:
 	var needs_rewrite := total > BYTE_LIMIT
 	if not needs_rewrite and not pending.is_empty() and not _eligible(pending[0], now):
 		needs_rewrite = true
+	for row in prepared:
+		if provable and row["session_id"] == session and not row["anonymous"] and is_launch_event(str(row["event"])):
+			fresh[row["event_id"]] = true
 	if needs_rewrite:
 		var combined: Array = pending.duplicate()
 		combined.append_array(prepared)
@@ -310,16 +318,22 @@ func _note_web_build(active: String) -> void:
 func ready() -> bool:
 	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (not _waiting_for_web_build and attempts == 0 and pending.size() >= AUTO_FLUSH_COUNT))
 
-func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}, max_bytes: int = 0) -> Dictionary:
+func has_fresh() -> bool:
+	return pending.any(func(row): return fresh.has(row["event_id"]))
+
+func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}, max_bytes: int = 0, fresh_only: bool = false) -> Dictionary:
 	if busy or pending.is_empty():
 		return {}
 	var now := int(Time.get_unix_time_from_system())
 	if not _eligible(pending[0], now):
 		if not _replace(pending.filter(func(row): return _eligible(row, now))) or pending.is_empty():
 			return {}
+	var rows := pending.filter(func(row): return fresh.has(row["event_id"])) if fresh_only else pending
+	if rows.is_empty():
+		return {}
 	# The play host accepts only its pinned release. Preserve older Web
 	# launches under their original build until it is played again or expires.
-	var build := _web_build if web and _web_build != "" else str(pending[0]["build_id"])
+	var build := _web_build if web and _web_build != "" else str(rows[0]["build_id"])
 	var limit := max_bytes if max_bytes > 0 else (WEB_BATCH_LIMIT if web else BATCH_LIMIT)
 	var envelope := {"partial": true, "events": []}
 	for k in envelope_extra.keys():
@@ -328,7 +342,7 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 	var size := JSON.stringify(envelope).to_utf8_buffer().size()
 	var batch: Array = []
 	var want_launch := -1
-	for item in pending:
+	for item in rows:
 		if batch.size() >= MAX_BATCH_EVENTS:
 			break
 		if str(item["build_id"]) != build:
@@ -389,6 +403,7 @@ func acknowledge(batch: Array, reply: Dictionary) -> bool:
 	var sent := {}
 	for row in batch:
 		sent[row["event_id"]] = true
+		fresh.erase(row["event_id"])
 	if not _replace(pending.filter(func(row): return not sent.has(row["event_id"]))):
 		return false
 	busy = false
