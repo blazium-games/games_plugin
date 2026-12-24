@@ -38,6 +38,9 @@ signal lobby_credentials_invalidated
 ## A guest session was merged into the account that just signed in. status: done, pending, skipped or none.
 signal guest_merged(status: String)
 
+# By path, because Blazium Engine has a native class with the name BlaziumGames.
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+
 const LAUNCH_TYPES := ["none", "daily", "continue", "open_popup", "custom_level", "join_lobby"]
 const ERROR_CODES := ["AUTH_REQUIRED", "NOT_SUPPORTED", "RATE_LIMITED", "NETWORK", "TIMEOUT", "FEATURE_OFF", "BAD_REQUEST", "SERVER_ERROR", "GUEST_MERGED", "UPGRADE_FAILED", "NO_HOST"]
 const CONTEXT_ARG := "--blazium-context="
@@ -518,7 +521,7 @@ func _adopt_session() -> void:
 	if games != null:
 		games.adopt_bridge_session()
 		return
-	BlaziumGames.session_epoch += 1
+	GamesScript.session_epoch += 1
 	var tree := get_tree()
 	if tree != null:
 		tree.call_group("blazium_lobby", "forget_session")

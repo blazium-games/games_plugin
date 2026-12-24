@@ -11,6 +11,7 @@ python tests/lobby_contract_test.py
 python tests/sapi_contract_test.py
 python tests/service_contract_test.py
 python tests/analytics_contract_test.py
+python tests/class_name_contract_test.py
 ```
 
 ## Headless Godot / Blazium tests
@@ -20,6 +21,7 @@ Run from this repository root with Godot 4.3+ or Blazium Engine:
 ```sh
 godot --headless --path . --import --quit
 godot --headless --path . --script res://tests/launch_queue_test.gd
+godot --headless --path . --script res://tests/class_name_test.gd
 godot --headless --path . --script res://tests/analytics_plugin_test.gd
 godot --headless --path . --script res://tests/event_flush_account_test.gd
 godot --headless --path . --script res://tests/account_reply_generation_test.gd
