@@ -113,10 +113,14 @@ assert '"editor":' in analytics and '"debug_build":' in analytics and '"editor_t
 assert "blazium/game/build_id" in plugin
 assert "blazium/analytics/require_user_consent" in plugin
 
-# ---- Web keepalive / sendBeacon & visibility/pagehide hooks ----
+# ---- Web keepalive / sendBeacon, signed-out /public/events fallback & visibility/pagehide hooks ----
 assert "keepalive:true" in games
 assert "sendBeacon" in games
 assert "visibilitychange" in games and "pagehide" in games
+assert "_is_web_signed_in()" in games
+assert 'err_code != "AUTH_REQUIRED"' in games
+assert "blazium-build-id" in games
+assert "blazium-app-id" in games
 
 # ---- Stock Godot 4.3+ compatibility across addons/ and examples/ ----
 forbidden_44_plus = [

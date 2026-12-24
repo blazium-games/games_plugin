@@ -167,6 +167,8 @@ func _ready() -> void:
 	add_to_group("blazium_games")
 	if game_uid == "":
 		game_uid = str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
+	if game_uid == "" and _is_web_platform():
+		game_uid = _resolve_web_game_uid()
 	if analytics_build_id == "":
 		analytics_build_id = str(ProjectSettings.get_setting("blazium/game/build_id", "")).strip_edges()
 	if not require_analytics_consent:
@@ -1174,11 +1176,11 @@ func is_using_engine_analytics() -> bool:
 		return true
 	return false
 
-## Resolves the build ID automatically from explicit override, node property, .blazium-build.yml,
-## ProjectSettings (blazium/game/build_id, application/analytics/build_id, application/config/version),
-## or Blazium Engine's Analytics singleton.
+## Resolves the build ID automatically from explicit override, node property, the Web play page meta tag,
+## .blazium-build.yml, ProjectSettings (blazium/game/build_id, application/analytics/build_id,
+## application/config/version), or Blazium Engine's Analytics singleton.
 func resolve_build_id(explicit: String = "") -> String:
-	return _analytics.resolve_build_id(explicit, analytics_build_id, _engine_analytics_singleton())
+	return _analytics.resolve_build_id(explicit, analytics_build_id, _engine_analytics_singleton(), PackedStringArray(), _resolve_web_build_id())
 
 ## Sets analytics/telemetry consent and persists the choice under user://.
 ## Accepts a bool (applies to all four categories) or a Dictionary with any of:
@@ -1314,6 +1316,8 @@ func start_session(explicit_build_id: String = "") -> String:
 			if typeof(cfg) == TYPE_DICTIONARY:
 				return str(cfg.get("session_id", _launch.session))
 		return _launch.session
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	var resolved_build := resolve_build_id(explicit_build_id)
 	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build):
 		progress_failed.emit("Set game_uid and a valid build ID before starting a session")
@@ -1330,7 +1334,13 @@ func start_session(explicit_build_id: String = "") -> String:
 			"seconds": int(unclosed["seconds"]),
 			"anonymous": bool(unclosed["anonymous"]),
 		})
-	var sid := LaunchQueue.new_id(_device_uid)
+	var sid := ""
+	if _is_web_platform():
+		var page_sid := _web_meta("blazium-session-id").to_lower()
+		if LaunchQueue.valid_hex32(page_sid) and page_sid != _device_uid and page_sid != str(unclosed.get("session_id", "")):
+			sid = page_sid
+	if sid == "":
+		sid = LaunchQueue.new_id(_device_uid)
 	_launch.session = sid
 	var now_unix := int(Time.get_unix_time_from_system())
 	_session_active = true
@@ -1349,7 +1359,7 @@ func start_session(explicit_build_id: String = "") -> String:
 		"client_time": now_unix,
 		"anonymous": anon,
 	})
-	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+	if _open_launch_queue() and _launch.append(rows, _is_web_platform()):
 		if _launch.ready() or analytics_test_mode:
 			flush_standard_events()
 	return sid
@@ -1387,9 +1397,9 @@ func end_session(reason: String = "") -> void:
 			"client_time": now_unix,
 			"anonymous": _analytics_anonymous(),
 		})
-	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+	if _open_launch_queue() and _launch.append(rows, _is_web_platform()):
 		if is_inside_tree():
-			flush_standard_events(reason == "quit" and OS.get_name() == "Web")
+			flush_standard_events(reason == "quit" and _is_web_platform())
 
 func _record_auto_boot_ok() -> void:
 	if _boot_ok_sent or not _session_active or not has_consent("usage") or is_using_engine_analytics():
@@ -1981,6 +1991,8 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 					props.erase("event")
 					eng.call("track", kind, props)
 		return
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	var resolved_build := resolve_build_id(build_id)
 	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build) or event_names.is_empty() or event_names.size() > 100:
 		progress_failed.emit("Send 1 to 100 launch events with the build ID")
@@ -1998,13 +2010,15 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		elif kind in ["boot_ok", "first_input"]:
 			record["ms"] = clampi(int(info.get("ms", Time.get_ticks_msec())), 0, 600000)
 		events.append(record)
-	if not _open_launch_queue() or not _launch.append(events, OS.get_name() == "Web"):
+	if not _open_launch_queue() or not _launch.append(events, _is_web_platform()):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
 	if _launch.ready() or analytics_test_mode:
 		flush_standard_events()
 
 func _open_launch_queue() -> bool:
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	if not _valid_uid(game_uid):
 		return false
 	# Public /public/events rows carry no credentials or user IDs on disk, so partitioning by game_uid
@@ -2059,14 +2073,82 @@ func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 
 	})
 	events_flushed.emit(accepted)
 
+func _is_web_platform() -> bool:
+	return OS.get_name() == "Web"
+
+func _web_meta(meta_name: String) -> String:
+	if not _is_web_platform() or not Engine.has_singleton("JavaScriptBridge"):
+		return ""
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return ""
+	var js := "(function(n){try{var m=typeof document!=='undefined'&&document.querySelector('meta[name=\"'+n+'\"]');return m?String(m.content||'').trim():'';}catch(e){return '';}})(%s)" % JSON.stringify(meta_name)
+	var raw = bridge.eval(js, true)
+	return str(raw).strip_edges() if raw != null else ""
+
+func _web_hostname() -> String:
+	if not _is_web_platform() or not Engine.has_singleton("JavaScriptBridge"):
+		return ""
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return ""
+	var raw = bridge.eval("typeof window!=='undefined'&&window.location?String(window.location.hostname||''):''", true)
+	return str(raw).strip_edges().to_lower() if raw != null else ""
+
+func _resolve_web_game_uid() -> String:
+	if not _is_web_platform():
+		return ""
+	if is_inside_tree():
+		var bridge = get_node_or_null("/root/BlaziumBridge")
+		if bridge != null and typeof(bridge.get("init_data")) == TYPE_DICTIONARY:
+			var game_info = bridge.init_data.get("game", {})
+			if typeof(game_info) == TYPE_DICTIONARY:
+				var from_init := str(game_info.get("uid", "")).strip_edges()
+				if _valid_uid(from_init):
+					return from_init
+	var from_meta := _web_meta("blazium-app-id")
+	if _valid_uid(from_meta):
+		return from_meta
+	var host := _web_hostname()
+	if host.ends_with(".play.blazium.online"):
+		var sub := host.substr(0, host.length() - ".play.blazium.online".length())
+		if _valid_uid(sub):
+			return sub
+	return ""
+
+func _resolve_web_build_id() -> String:
+	if not _is_web_platform():
+		return ""
+	var from_meta := _web_meta("blazium-build-id")
+	if LaunchQueue.valid_build_id(from_meta):
+		return from_meta
+	if is_inside_tree():
+		var bridge = get_node_or_null("/root/BlaziumBridge")
+		if bridge != null and typeof(bridge.get("init_data")) == TYPE_DICTIONARY:
+			var game_info = bridge.init_data.get("game", {})
+			if typeof(game_info) == TYPE_DICTIONARY:
+				var b := str(game_info.get("build_id", game_info.get("build_uid", ""))).strip_edges()
+				if LaunchQueue.valid_build_id(b):
+					return b
+	return ""
+
 func _has_web_bridge() -> bool:
-	if OS.get_name() != "Web" or not is_inside_tree():
+	if not _is_web_platform() or not is_inside_tree():
 		return false
 	var bridge = get_node_or_null("/root/BlaziumBridge")
 	return bridge != null and bridge.has_method("is_web_bridged") and bool(bridge.is_web_bridged())
 
+func _is_web_signed_in() -> bool:
+	if not _has_web_bridge():
+		return false
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or typeof(bridge.get("init_data")) != TYPE_DICTIONARY:
+		return false
+	var player = bridge.init_data.get("player", null)
+	return typeof(player) == TYPE_DICTIONARY and bool(player.get("signed_in", false))
+
 func _flush_web_keepalive() -> bool:
-	if OS.get_name() != "Web" or not has_consent("usage") or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
+	if not _is_web_platform() or not has_consent("usage") or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return false
 	var bridge = Engine.get_singleton("JavaScriptBridge") if Engine.has_singleton("JavaScriptBridge") else null
 	if bridge == null:
@@ -2086,11 +2168,12 @@ func _flush_web_keepalive() -> bool:
 		JSON.stringify(url), JSON.stringify(body_json), JSON.stringify(game_uid), JSON.stringify(build)
 	]
 	js += "if(typeof fetch==='function'){fetch(u,{method:'POST',headers:h,body:b,keepalive:true,mode:'cors',credentials:'omit'}).catch(function(){});return 1;}"
-	if LaunchQueue.is_launch_only(batch) and _has_web_bridge():
+	if LaunchQueue.is_launch_only(batch) and _has_web_bridge() and _is_web_signed_in():
 		var bridge_body := JSON.stringify(LaunchQueue.bridge_request(batch))
 		js += "if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){return navigator.sendBeacon('/blazium/progress/write',new Blob([%s],{type:'application/json'}))?1:0;}" % JSON.stringify(bridge_body)
 	js += "}catch(e){}return 0;})();"
-	return bool(bridge.eval(js, true))
+	var eval_res = bridge.eval(js, true)
+	return eval_res != null and bool(eval_res)
 
 ## Begins a non-blocking send of the persistent analytics queue. New events stay queued during the request.
 func flush_standard_events(keepalive: bool = false) -> void:
@@ -2101,12 +2184,12 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		return
 	if not has_consent("usage"):
 		return
-	if keepalive and OS.get_name() == "Web":
+	var web := _is_web_platform()
+	if keepalive and web:
 		_flush_web_keepalive()
 		return
 	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return
-	var web := OS.get_name() == "Web"
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
 	var hints := _analytics.envelope_hints(analytics_test_mode)
 	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
@@ -2114,14 +2197,19 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		return
 	var batch: Array = snapshot["events"]
 	var owner := [_login_gen, session_epoch, game_uid, _launch]
-	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge():
-		# Stay on the signed play origin for Web launch milestones when hosted in the play frame.
+	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge() and _is_web_signed_in():
+		# Signed-in play-page launches can relay on the play origin; signed-out, embedded and
+		# shared plays get 403 from loadPlaySession, so fall through to /public/events.
 		var result := await _bridge_call("player.events", LaunchQueue.bridge_request(batch))
 		if not _current_launch_request(owner):
 			return
-		var reply := _bridge_data(result) if bool(result.get("ok", false)) else {}
-		_finish_launch_batch(batch, reply)
-		return
+		if bool(result.get("ok", false)):
+			_finish_launch_batch(batch, _bridge_data(result))
+			return
+		var err_code := str(result.get("error", {}).get("code", ""))
+		if err_code != "AUTH_REQUIRED" and err_code != "NO_HOST":
+			_finish_launch_batch(batch, {})
+			return
 	var http := HTTPRequest.new()
 	_launch_http = http
 	http.timeout = 15.0

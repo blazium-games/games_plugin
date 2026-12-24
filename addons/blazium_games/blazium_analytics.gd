@@ -344,13 +344,16 @@ func clear_manifest_cache() -> void:
 	_manifest_cache_loaded = false
 	_manifest_cache.clear()
 
-func resolve_build_id(explicit: String, node_build_id: String, engine_analytics: Object = null, manifest_paths: PackedStringArray = PackedStringArray()) -> String:
+func resolve_build_id(explicit: String, node_build_id: String, engine_analytics: Object = null, manifest_paths: PackedStringArray = PackedStringArray(), web_build_id: String = "") -> String:
 	var direct := explicit.strip_edges()
 	if direct != "":
 		return direct
 	var prop := node_build_id.strip_edges()
 	if prop != "" and Queue.valid_build_id(prop):
 		return prop
+	var from_web := web_build_id.strip_edges()
+	if from_web != "" and Queue.valid_build_id(from_web):
+		return from_web
 	var manifest := read_build_manifest(manifest_paths)
 	var from_manifest := str(manifest.get("build_id", "")).strip_edges()
 	if from_manifest != "" and Queue.valid_build_id(from_manifest):
