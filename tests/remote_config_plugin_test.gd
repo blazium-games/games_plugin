@@ -100,6 +100,29 @@ func _init() -> void:
 	_check(url.contains("language=en-us"), "language normalized")
 	_check(not url.contains("install_id") and not url.contains("rollout_key"), "no install_id or rollout_key when declined")
 
+	# 5. A/B experiment metadata is ignored unless allow_experiments=true (analytics consent granted).
+	var ab_reply := {
+		"ok": true,
+		"data": {
+			"version": "v5",
+			"channel": "stable",
+			"values": {"xp_mult": 2.5},
+			"experiment_id": "exp_xp_01",
+			"experiment_variant": "turbo",
+			"experiments": [
+				{"experiment_id": "exp_xp_01", "experiment_variant": "turbo", "is_control": false},
+			],
+		},
+	}
+	fresh.apply_response(ab_reply, "\"rc-ab-0\"", false)
+	_check(fresh.get_experiment_id() == "", "experiments ignored when allow_experiments is false")
+	_check(fresh.get_experiment_variant("exp_xp_01") == "", "variant empty without consent")
+	fresh.apply_response(ab_reply, "\"rc-ab-1\"", true)
+	_check(fresh.get_experiment_id() == "exp_xp_01", "experiment_id recorded when consented")
+	_check(fresh.get_experiment_variant("exp_xp_01") == "turbo", "experiment_variant recorded when consented")
+	fresh.clear_experiments()
+	_check(fresh.get_experiment_id() == "", "clear_experiments wipes experiment metadata")
+
 	# Cleanup test cache file.
 	restarted.clear_cache()
 	node.free()
