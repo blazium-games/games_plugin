@@ -8,7 +8,55 @@ const SAPI_CHANNEL_SETTING := "blazium/sapi/channel"
 const ANALYTICS_CONSENT_SETTING := "blazium/analytics/require_user_consent"
 const ANALYTICS_AUTO_SESSIONS_SETTING := "blazium/analytics/auto_sessions"
 
+const GAMES_SCRIPT := "res://addons/blazium_games/blazium_games.gd"
+const CLASS_LINE := "class_name BlaziumGames"
+const CLASS_LINE_OFF := "#class_name BlaziumGames"
+
+## Blazium Engine 0.9 and newer has a native class with the name BlaziumGames, and a script may not
+## use the name of a native class. So the first line of blazium_games.gd is a comment there. On every
+## other engine it stays a global class, and it comes back when a project returns to one.
+static func fitted_source(source: String, has_native_class: bool) -> String:
+	var from := CLASS_LINE if has_native_class else CLASS_LINE_OFF
+	var to := CLASS_LINE_OFF if has_native_class else CLASS_LINE
+	# Only the whole line: a longer name is a change of the developer.
+	if source.get_slice("\n", 0).strip_edges() != from:
+		return source
+	return to + source.substr(from.length())
+
+## Writes a copy first, so a full disk never leaves half a script.
+static func _replace_file(path: String, text: String) -> bool:
+	var copy := path + ".new"
+	var file := FileAccess.open(copy, FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(text)
+	file.close()
+	if FileAccess.get_file_as_string(copy) == text and DirAccess.rename_absolute(ProjectSettings.globalize_path(copy), ProjectSettings.globalize_path(path)) == OK:
+		return true
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(copy))
+	return false
+
+func _fit_class_name() -> void:
+	var source := FileAccess.get_file_as_string(GAMES_SCRIPT)
+	var fitted := fitted_source(source, ClassDB.class_exists("BlaziumGames"))
+	if source == "" or fitted == source:
+		return
+	if not _replace_file(GAMES_SCRIPT, fitted):
+		push_error("blazium_games: cannot write " + GAMES_SCRIPT + ". Change its first line to \"" + fitted.get_slice("\n", 0).strip_edges() + "\".")
+		return
+	print("blazium_games: changed the first line of blazium_games.gd to fit this engine. Commit the change.")
+	# A copy that was loaded before still has the old text.
+	var script := load(GAMES_SCRIPT) as GDScript
+	if script != null:
+		script.source_code = fitted
+		script.reload(true)
+	var files := EditorInterface.get_resource_filesystem()
+	if files.is_scanning():
+		await files.filesystem_changed
+	files.update_file(GAMES_SCRIPT)
+
 func _enter_tree() -> void:
+	_fit_class_name()
 	if not ProjectSettings.has_setting(SETTING):
 		ProjectSettings.set_setting(SETTING, "")
 	ProjectSettings.set_initial_value(SETTING, "")

@@ -6,6 +6,15 @@ Godot 4.3+ addon for [Blazium Games](https://blazium.games), a game publishing p
 
 Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id. Works on stock Godot 4.3 and newer, as well as Blazium Engine.
 
+Blazium Engine 0.9 and newer has a native class with the name `BlaziumGames`, and a script may not use the name of a native class. When the plugin is enabled there, it turns the first line of `blazium_games.gd` into a comment and prints a message. Commit that change. The node, its signals and its functions stay the same, so `$BlaziumGames` works on every engine. When the project goes back to Godot, the plugin restores the line. If you copied the addon and did not enable the plugin, change the first line to `#class_name BlaziumGames` yourself.
+
+On Blazium Engine 0.9 and newer, the plain name `BlaziumGames` in your code means the native class. To name the type of the addon's node on every engine, load it by path:
+
+```gdscript
+const Games := preload("res://addons/blazium_games/blazium_games.gd")
+@onready var games: Games = $BlaziumGames
+```
+
 `server_progress` is the only progress call that uses `await`. Every other call returns through a signal (and `request_scoped_token`, `request_chat_token`, and `merge_status` use `await`). `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
 
 The long guide is [Engines](https://docs.blazium.games/docs/engines).

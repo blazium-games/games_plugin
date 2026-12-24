@@ -9,6 +9,9 @@ extends Node
 signal call_completed(logic: String, status: int, body: Variant, request_id: String)
 signal call_failed(logic: String, status: int, error_key: String, message: String, request_id: String)
 
+# By path, because Blazium Engine has a native class with the name BlaziumGames.
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+
 const SAPI := "https://sapi.blazium.online"
 const MAX_BODY_BYTES := 64 * 1024
 
@@ -151,13 +154,13 @@ func invoke(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void
 		var key := str(opts.get("idempotency_key", ""))
 		headers.append("Idempotency-Key: " + (key if key != "" else _new_key()))
 	# The token is added per attempt in _send, so a retry gets a fresh one and keeps the other headers.
-	var req := {"logic": logic, "url": url, "headers": headers, "verb": verbs[method], "body": body, "anonymous": bool(opts.get("anonymous", false)), "scoped": false, "refreshed": false, "epoch": BlaziumGames.session_epoch}
+	var req := {"logic": logic, "url": url, "headers": headers, "verb": verbs[method], "body": body, "anonymous": bool(opts.get("anonymous", false)), "scoped": false, "refreshed": false, "epoch": GamesScript.session_epoch}
 	_send(req, 0)
 
 ## A signed-in call belongs to the account that was signed in when it was made. Once that account
 ## session ends, the call is not sent again (retry or new token) and its reply is dropped.
 static func _same_session(req: Dictionary) -> bool:
-	return bool(req["anonymous"]) or int(req.get("epoch", -1)) == BlaziumGames.session_epoch
+	return bool(req["anonymous"]) or int(req.get("epoch", -1)) == GamesScript.session_epoch
 
 ## Same as invoke. Kept for projects written against the first release.
 func call_logic(logic: String, args: Dictionary = {}, opts: Dictionary = {}) -> void:
@@ -263,4 +266,4 @@ func get_public_config() -> void:
 		call_failed.emit("_config", 0, "bad_request", "blazium/game/game_uid is not set", "")
 		return
 	var url := _base() + "/v1/" + _game_uid.uri_encode() + "/_config?channel=" + _channel().uri_encode()
-	_send({"logic": "_config", "url": url, "headers": PackedStringArray(["Accept: application/json"]), "verb": HTTPClient.METHOD_GET, "body": "", "anonymous": true, "scoped": false, "refreshed": false, "epoch": BlaziumGames.session_epoch}, 0)
+	_send({"logic": "_config", "url": url, "headers": PackedStringArray(["Accept: application/json"]), "verb": HTTPClient.METHOD_GET, "body": "", "anonymous": true, "scoped": false, "refreshed": false, "epoch": GamesScript.session_epoch}, 0)

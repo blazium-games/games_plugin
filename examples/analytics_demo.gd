@@ -2,7 +2,8 @@ extends Control
 ## Example scene exercising every BlaziumGames analytics, session and consent call.
 ## Works in stock Godot 4.3+ and Blazium Engine (delegates to Analytics singleton when active).
 
-@onready var blazium: BlaziumGames = $BlaziumGames
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+@onready var blazium: GamesScript = $BlaziumGames
 @onready var log_output: RichTextLabel = $Margin/Root/LogOutput
 @onready var status_label: Label = $Margin/Root/StatusLabel
 

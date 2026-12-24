@@ -25,6 +25,9 @@ signal action_refused(action_id: String, code: String, message: String)
 signal lobby_data_received(data: Dictionary)
 signal lobby_left
 
+# By path, because Blazium Engine has a native class with the name BlaziumGames.
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+
 const LOBBY_URL := "wss://lobby.blazium.online/"
 const API := "https://api.blazium.online/api/v1"
 
@@ -91,7 +94,7 @@ func _ready() -> void:
 	add_to_group("blazium_lobby")
 
 func _enter_tree() -> void:
-	if _holds_session() and _epoch != BlaziumGames.session_epoch:
+	if _holds_session() and _epoch != GamesScript.session_epoch:
 		forget_session()
 
 func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> void:
@@ -273,7 +276,7 @@ func _connect(jwt: String) -> void:
 func _process(_delta: float) -> void:
 	if _socket == null:
 		return
-	if _epoch != BlaziumGames.session_epoch:
+	if _epoch != GamesScript.session_epoch:
 		forget_session()
 		return
 	_socket.poll()
@@ -300,13 +303,13 @@ func _process(_delta: float) -> void:
 		_on_message(parsed)
 
 func _ask_service(jwt: String, path: String, body: Dictionary) -> void:
-	var epoch := BlaziumGames.session_epoch
+	var epoch := GamesScript.session_epoch
 	_epoch = epoch
 	_hold_ice(true)
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		if epoch != BlaziumGames.session_epoch:
+		if epoch != GamesScript.session_epoch:
 			http.queue_free()
 			return
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
@@ -572,7 +575,7 @@ func _peers(payload: Dictionary) -> Array:
 func _send(op: String, payload: Dictionary, lobby: String = "", action_id: String = "") -> String:
 	if _socket == null:
 		return ""
-	if _epoch != BlaziumGames.session_epoch:
+	if _epoch != GamesScript.session_epoch:
 		forget_session()
 		return ""
 	var request_id := str(_next_id)

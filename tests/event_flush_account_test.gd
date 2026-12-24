@@ -7,6 +7,7 @@ extends SceneTree
 ## The process exits 0 only when every check below passes. Until the flush keeps a batch with
 ## the sign-in that owned it, the cross-account checks fail and the process exits 1.
 
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
 const GAME_UID := "11111111-1111-4111-8111-111111111111"
 const PREV_TOKEN := "placeholder-login-prev"
 const NEXT_TOKEN := "placeholder-login-next"
@@ -20,7 +21,7 @@ var server := TCPServer.new()
 var port := 0
 
 class LocalGames:
-	extends BlaziumGames
+	extends GamesScript
 	var api_base := "http://127.0.0.1:9"
 	func _api() -> String:
 		return api_base
@@ -44,7 +45,7 @@ func _placeholder_jwt(sub: String) -> String:
 	var payload := _b64url('{"exp":4102444800,"sub":"%s"}' % sub)
 	return header + "." + payload + ".placeholder"
 
-func _login_message(games: BlaziumGames, token: String) -> void:
+func _login_message(games: GamesScript, token: String) -> void:
 	games._socket = WebSocketPeer.new()
 	games._on_message({"action": "jwt", "jwt": token, "uid": "uid-" + token})
 
@@ -117,7 +118,7 @@ func _reply(peer: StreamPeerTCP, status_line: String) -> void:
 	var text := "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" % status_line
 	peer.put_data(text.to_utf8_buffer())
 
-func _wait_until_idle(games: BlaziumGames, frames: int) -> bool:
+func _wait_until_idle(games: GamesScript, frames: int) -> bool:
 	for _i in frames:
 		if not games._event_flushing:
 			return true
@@ -156,7 +157,7 @@ func _start_flush(token: String, event_name: String, field: String) -> Dictionar
 		printerr("  request was: %s auth=%s body=%s" % [req.get("request_line", ""), req.get("auth", ""), req.get("body", "")])
 	return {"games": games, "peer": peer, "req": req}
 
-func _finish_then_flush_again(games: BlaziumGames, peer: StreamPeerTCP, status_line: String, close_without_status: bool) -> Dictionary:
+func _finish_then_flush_again(games: GamesScript, peer: StreamPeerTCP, status_line: String, close_without_status: bool) -> Dictionary:
 	if close_without_status:
 		peer.disconnect_from_host()
 	else:
@@ -223,7 +224,7 @@ func _same_account_retries_after_500() -> void:
 		printerr("  retry was: %s auth=%s body=%s" % [req.get("request_line", ""), req.get("auth", ""), req.get("body", "")])
 	await _drop_games(games)
 
-func _switch_to_next(games: BlaziumGames, how: String) -> void:
+func _switch_to_next(games: GamesScript, how: String) -> void:
 	if how == "restore":
 		var token := _placeholder_jwt("next-player")
 		games.set_meta("next_token", token)
