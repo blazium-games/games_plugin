@@ -88,20 +88,23 @@ func _init() -> void:
 	lobby.forget_session()
 	_check(lobby.current_lobby_id() == "" and not lobby._auth_ok, "forget_session clears the lobby")
 
-	# Analytics: one device id per install.
+	# Analytics: consent gates device_uid; after consent it is stable per install, and signed-in mode queues until login.
 	var games := BlaziumGames.new()
 	root.add_child(games)
+	games.set_consent(true)
 	var a: String = games.device_uid()
 	var again := BlaziumGames.new()
 	root.add_child(again)
 	_check(a.length() == 32 and again.device_uid() == a, "device_uid is stable")
 	games.event_flush_seconds = 0.0
+	games.use_signed_in_events = true
 	for i in 5:
 		games.queue_event("level_done", {"level": i})
 	_check(games._event_queue.size() == 5, "queue keeps events until a flush")
 	_check(games._event_queue[0].get("device_uid", "") == a, "queued events carry the device")
 	games.flush_events()
 	_check(games._event_queue.size() == 5, "no flush without a login")
+	games.delete_my_data()
 
 	if failures == 0:
 		print("lobby routing ok")

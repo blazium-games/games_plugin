@@ -55,6 +55,7 @@ func _new_games() -> LocalGames:
 	games.game_uid = GAME_UID
 	games.event_flush_seconds = 0.0
 	games.persist_session = false
+	games.use_signed_in_events = true
 	return games
 
 func _parse_request(buf: PackedByteArray) -> Dictionary:

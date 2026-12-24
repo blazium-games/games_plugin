@@ -1,20 +1,47 @@
 # Blazium Games for Godot
 
-Godot addon for [Blazium Games](https://blazium.games), a game publishing platform operated by Divine Games, Inc. It signs in, then uses that session for lobbies and peer connections. It also covers Steam sign-in, bug reports, ownership, achievements, stats, events, presence, patch notices, item transfer, and server progress. It does not ship the native library.
+Godot 4.3+ addon for [Blazium Games](https://blazium.games), a game publishing platform operated by Divine Games, Inc. It handles sign-in, lobbies, peer connections, Steam sign-in, bug reports, ownership, achievements, stats, persistent analytics and sessions, presence, patch notices, item transfer, and server progress. It does not ship the native library.
 
 ## Install
 
-Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id.
+Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id. Works on stock Godot 4.3 and newer, as well as Blazium Engine.
 
-`server_progress` is the only call that uses `await`. Every other call returns through a signal. Use `record_standard_events` once per launch milestone. `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
+`server_progress` is the only progress call that uses `await`. Every other call returns through a signal (and `request_scoped_token`, `request_chat_token`, and `merge_status` use `await`). `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
 
 The long guide is [Engines](https://docs.blazium.games/docs/engines).
 
-## Optional launch statistics
+## Analytics, typed events, sessions and consent
 
-After the player opts in, call `record_standard_events(build_id)` on launch and `record_standard_batch(build_id, ["boot_ok"])` on the first completed frame. When leaving the game, call `record_standard_batch(build_id, ["session_end", "quit"])`. Times default to the elapsed process time. To supply a measured duration use a dictionary such as `{"event": "session_end", "seconds": 42}`. Crash reporting is separate.
+Custom, built-in, and launch events share one persistent disk queue under `user://` and send to `POST /api/v1/public/events` with `X-App-Id` and `X-Build-Id`. No player sign-in or paid plan is required.
 
-The plugin saves these milestones under `user://`. It retries previous launches on startup, sends once 50 events are queued or 30 seconds have passed, and stores up to 5 MiB for seven days. Each request contains up to 100 events and 256 KiB. Use a registered build UID or external ID of up to 64 characters. On the Web, a signed-in play session relays anonymous launch events through the same-origin SDK. The plugin limits this batch to 48 KiB so the host can add its session envelope. A missing or incomplete acknowledgement leaves the batch queued. A Web session can send only its own build’s launches. Earlier releases retain their original entries until that build runs again or the entries expire. Failed sends back off with a random delay. When the service accepts part of a batch, `progress_recorded` includes the accepted count and the rejected indexes. Use `flush_standard_events()` for an immediate asynchronous send. Call `clear_standard_events()` and stop recording if the player withdraws consent.
+- **Build ID auto-detection:** set `analytics_build_id`, export with `.blazium-build.yml`, or configure `blazium/game/build_id`, `application/analytics/build_id`, or `application/config/version`. Callers do not need to pass a build ID on every event.
+- **Blazium Engine delegation:** when running on Blazium Engine with its built-in `Analytics` module enabled, the plugin automatically delegates analytics calls to the `Analytics` singleton so events are never sent twice.
+- **Durable delivery:** events are written to disk first with a stable 32-hex `event_id` and `partial: true`, survive process restarts and account switches, and flush every 30 seconds, at 50 queued events, on pause, and on quit (using `fetch(..., { keepalive: true })` / `sendBeacon` on Web hide/unload). Each request is capped at 100 events and 256 KiB (48 KiB through the Web play bridge). The local queue retains up to 5 MiB for 7 days and evicts free events before sessions and purchases when full. Retries follow `Retry-After` and exponential backoff with jitter, keeping events on 429/5xx/network failures and dropping only rows the service explicitly rejected.
+- **Consent & privacy:** call `set_consent(bool)` or `set_consent({"crashes": ..., "errors": ..., "performance": ..., "usage": ...})`. Choices are saved under `user://`. When `require_analytics_consent` (or `blazium/analytics/require_user_consent`) is enabled, nothing is stored or sent before a choice is made. No install ID file (`user://blazium_device.cfg`) is created before usage consent. Declining usage consent, calling `reset_install_id()`, or calling `delete_my_data()` immediately deletes the local queue, install ID file, and local analytics state.
+- **Sessions & device stats:** call `start_session()` / `end_session()` (or set `auto_manage_sessions = true`). If a prior run ended without closing, the next `start_session()` emits the previous session's `session_end` using its last known timestamp. Pauses longer than 30 minutes roll over into a new session on resume. Per-level attempts, session count, and total playtime are tracked locally.
+- **Typed helpers:**
+  - `track(event_name, fields, opts)`
+  - `level_start(level, extra)`, `level_complete(level, score, extra)`, `level_fail(level, score, reason, extra)`
+  - `currency_earned(currency, amount, item_type, item_id, extra)`, `currency_spent(currency, amount, item_type, item_id, extra)`
+  - `item_acquired(item_id, item_type, amount, source, extra)`, `item_used(item_id, item_type, amount, source, extra)`
+  - `purchase(currency, amount_cents, item_id, item_type, place, store, transaction_id, extra)`
+  - `ad_event(action, ad_type, network, placement, extra)`
+  - `error_event(severity, message, where, extra)`
+  - `screen(screen_name, extra)`, `ui_action(action_name, screen_name, extra)`
+  - `match_start(mode, map_name, extra)`, `match_end(result, score, seconds, extra)`, `tutorial_step(step, step_name, completed, extra)`
+  - `set_global_fields(fields)`, `set_player_group(group, experiment, variant)`, `set_config_version(version)`, `flush_events()`
+- **Signed-in player-identified route:** set `use_signed_in_events = true` (or pass `{"signed_in": true}` to `track()`) when you explicitly need player-identified progress events routed through `/private/player/progress`.
+- **Legacy helpers:** `record_event`, `queue_event`, `record_standard_events` (queues one named launch milestone, default `"session_start"`), `record_standard_batch`, `flush_standard_events`, and `clear_standard_events` remain supported for existing projects.
+- **Example scene:** open `examples/analytics_demo.tscn` to test every call interactively.
+
+```gdscript
+$BlaziumGames.set_consent({"crashes": true, "errors": true, "performance": true, "usage": true})
+$BlaziumGames.start_session()
+$BlaziumGames.level_start("forest_1")
+$BlaziumGames.level_complete("forest_1", 1250)
+$BlaziumGames.currency_earned("gold", 100, "reward", "chest")
+$BlaziumGames.flush_events()
+```
 
 ## Scripted API
 
@@ -33,7 +60,7 @@ A token lasts minutes, is cached until a minute before it ends, and is dropped o
 
 `BlaziumGames.start_login()` works in a game that is not started by the launcher: it asks `login.blazium.online` for a link and a short code, and emits `login_url_received(url)` and `login_code_received(user_code, verification_url)` (show the code on a console or TV, or the link as a QR code). `login_pending(gate)` means the website still has a step for the player; `login_failed(message)` and `session_expired` report the rest. `cancel_login()` stops waiting.
 
-The addon renews the session before it ends (`refresh_session()`, signal `session_refreshed(jwt)`), saves it so `restore_session()` signs a returning player in again (`restore_session_from(token)` if your game keeps the token itself), and `logout()` forgets it. With `persist_session` on, the token is kept only in the operating system's credential store (Secret Service through `secret-tool` on Linux and BSD, the login keychain on macOS, DPAPI for the current user on Windows). Web, Android, iOS, consoles, and desktops without such a store save nothing: keep the token in the platform's protected storage and use `restore_session_from`. A `user://blazium_session.dat` left by an earlier version is deleted, not read. `request_chat_token()` returns the host, port and a short-lived password for the Blazium IRC server. Scoped tokens from `request_scoped_token` are dropped whenever the session changes, and `start_login()` and `restore_session_from()` also forget a stored Steam session before they wait on the network. `logout()`, `start_login()`, a completed sign-in and both restore calls also close every `BlaziumLobby` socket and drop its admit ticket, and clear the relay servers, ICE session and deferred login on every `BlaziumIce` node, so the next player cannot carry on in the previous player's lobby or voice session. A request still in flight when the sign-in (or, for a call sent with it, the Steam session) changes gets no reply: its `*_ready`, `*_failed`, `item_completed`, `bug_reported`, `progress_recorded` or `events_flushed` signal never fires, a 401 in it does not emit `session_expired`, a `logout()` overtaken by a new sign-in does not emit `logged_out`, and a `BlaziumSapi` call is neither retried nor sent again with the next player's token. The repo's `tests/*_contract_test.py` check the call shapes; the sign-in flow has not been run in a Godot editor or on a console from this repo.
+The addon renews the session before it ends (`refresh_session()`, signal `session_refreshed(jwt)`), saves it so `restore_session()` signs a returning player in again (`restore_session_from(token)` if your game keeps the token itself), and `logout()` forgets it. With `persist_session` on, the token is kept only in the operating system's credential store (Secret Service through `secret-tool` on Linux and BSD, the login keychain on macOS, DPAPI for the current user on Windows). Web, Android, iOS, consoles, and desktops without such a store save nothing: keep the token in the platform's protected storage and use `restore_session_from`. A `user://blazium_session.dat` left by an earlier version is deleted, not read. `request_chat_token()` returns the host, port and a short-lived password for the Blazium IRC server. Scoped tokens from `request_scoped_token` are dropped whenever the session changes, and `start_login()` and `restore_session_from()` also forget a stored Steam session before they wait on the network. `logout()`, `start_login()`, a completed sign-in and both restore calls also close every `BlaziumLobby` socket and drop its admit ticket, and clear the relay servers, ICE session and deferred login on every `BlaziumIce` node, so the next player cannot carry on in the previous player's lobby or voice session. A request still in flight when the sign-in (or, for a call sent with it, the Steam session) changes gets no reply: its `*_ready`, `*_failed`, `item_completed`, `bug_reported`, `progress_recorded` or `events_flushed` signal never fires, a 401 in it does not emit `session_expired`, a `logout()` overtaken by a new sign-in does not emit `logged_out`, and a `BlaziumSapi` call is neither retried nor sent again with the next player's token.
 
 ## Platform
 

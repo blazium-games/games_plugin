@@ -143,6 +143,7 @@ func _new_games() -> LocalApiGames:
 	games.api_base = _base
 	root.add_child(games)
 	games.game_uid = GAME_UID
+	games.use_signed_in_events = true
 	return games
 
 func _sign_in_restore(games, token: String) -> bool:
