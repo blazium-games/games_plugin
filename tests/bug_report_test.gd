@@ -1,0 +1,257 @@
+extends SceneTree
+
+## Bug reports: the form that is sent, guests, a picture that cannot be sent, and reports kept on the
+## device until the service answers. No real network: a local TCP server answers.
+##
+## Run from the repo root (import once first):
+##   blazium --headless --path . --import --quit
+##   blazium --headless --path . --script res://tests/bug_report_test.gd
+
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+const GAME_UID := "11111111-1111-4111-8111-111111111111"
+const SHOT := "user://bug_report_test.png"
+const WAIT_MS := 3000
+
+class Probe:
+	extends GamesScript
+	var api_base := ""
+	func _api() -> String:
+		return api_base
+
+var failures := 0
+var _server := TCPServer.new()
+var _conns: Array = []
+var _base := ""
+
+func _check(cond: bool, what: String) -> void:
+	if not cond:
+		failures += 1
+		printerr("FAIL: " + what)
+
+func _init() -> void:
+	call_deferred("_main")
+
+func _b64url(text: String) -> String:
+	return Marshalls.raw_to_base64(text.to_utf8_buffer()).replace("+", "-").replace("/", "_").replace("=", "")
+
+func _placeholder_jwt(subject: String) -> String:
+	return _b64url('{"alg":"none"}') + "." + _b64url('{"exp":2000000000,"sub":"%s"}' % subject) + ".placeholder"
+
+func _games() -> Probe:
+	var g := Probe.new()
+	g.api_base = _base
+	g.game_uid = GAME_UID
+	g.analytics_build_id = "build-7"
+	root.add_child(g)
+	return g
+
+func _watch(g: Node) -> Array:
+	var seen := []
+	g.bug_reported.connect(func(uid: String): seen.append("sent:" + uid))
+	g.bug_report_failed.connect(func(m: String): seen.append("failed:" + m))
+	g.bug_report_incomplete.connect(func(part: String, _reason: String): seen.append("incomplete:" + part))
+	g.bug_report_saved.connect(func(_id: String): seen.append("saved"))
+	return seen
+
+func _main() -> void:
+	if _server.listen(0, "127.0.0.1") != OK:
+		printerr("HARNESS: TCPServer.listen failed")
+		quit(1)
+		return
+	_base = "http://127.0.0.1:%d/api/v1" % _server.get_local_port()
+	var image := Image.create(4, 4, false, Image.FORMAT_RGB8)
+	image.save_png(SHOT)
+	await _player_and_guest()
+	await _parts_left_out()
+	await _kept_and_sent_later()
+	await _form()
+	_server.stop()
+	DirAccess.remove_absolute(SHOT)
+	print("bug report ok" if failures == 0 else "bug report failures: %d" % failures)
+	quit(1 if failures > 0 else 0)
+
+func _player_and_guest() -> void:
+	var g := _games()
+	g.clear_saved_bug_reports()
+	var seen := _watch(g)
+	g.jwt = _placeholder_jwt("a")
+	g.report_bug("Door stuck", "1.2", "", "", "the log", SHOT)
+	var conn = await _wait_request("/games/%s/bugs" % GAME_UID)
+	_check(conn != null, "player: request arrived")
+	var h: Dictionary = conn.req.headers
+	_check(str(h.get("authorization", "")) == "Bearer " + g.jwt and h.get("x-app-id") == GAME_UID and h.get("x-build-id") == "build-7", "player: headers %s" % [h.keys()])
+	_check(str(h.get("idempotency-key", "")).length() == 32, "player: a retry can be recognised")
+	for part in ['name="message"\r\n\r\nDoor stuck', 'name="client_version"\r\n\r\n1.2', 'name="log"\r\n\r\nthe log', 'name="os"\r\n\r\n' + OS.get_name()]:
+		_check(str(conn.req.raw).contains(part.to_utf8_buffer().hex_encode()), "player: has " + part)
+	_check(str(conn.req.raw).contains(FileAccess.get_file_as_bytes(SHOT).hex_encode()), "player: the picture is whole")
+	_respond(conn, 201, '{"data":{"bug_uid":"bug-1"}}')
+	await _until(func(): return seen.size() == 1)
+	_check(seen == ["sent:bug-1"], "player: %s" % [seen])
+	seen.clear()
+	g.jwt = ""
+	g.report_bug("Guest here")
+	conn = await _wait_request("/public/bugs")
+	_check(conn != null and not conn.req.headers.has("authorization") and conn.req.headers.get("x-build-id") == "build-7", "guest: public route")
+	_respond(conn, 403, '{"error":{"code":4030,"message":"unknown build"}}')
+	await _until(func(): return seen.size() == 1)
+	_check(seen == ["failed:unknown build"] and g._saved_bugs().is_empty(), "guest: a refusal is passed on and not kept: %s" % [seen])
+	g.free()
+
+func _parts_left_out() -> void:
+	var g := _games()
+	var seen := _watch(g)
+	g.jwt = _placeholder_jwt("a")
+	for path in ["user://no_such.png", "C:/elsewhere/shot.png", "/elsewhere/shot.png", "user://../x.png"]:
+		seen.clear()
+		g.report_bug("m", "", "", "", "", path)
+		var conn = await _wait_request("/bugs")
+		_check(conn != null and seen == ["incomplete:screenshot"] and not str(conn.req.body).contains("screenshot"), "parts: %s is reported and the rest is sent: %s" % [path, seen])
+		_respond(conn, 200, '{"data":{"bug_uid":"bug-2"}}')
+		await _until(func(): return seen.size() == 2)
+	seen.clear()
+	g.report_bug("m", "", "", "", "first line\n" + "x".repeat(300) + "\n" + "y".repeat(512 * 1024 - 100) + "\nlast line")
+	var big = await _wait_request("/bugs")
+	_check(big != null and seen == ["incomplete:log"] and str(big.req.raw).contains("last line".to_utf8_buffer().hex_encode()) and not str(big.req.raw).contains("first line".to_utf8_buffer().hex_encode()), "parts: the end of a long log is sent")
+	_respond(big, 200, '{"data":{"bug_uid":"bug-3"}}')
+	await _until(func(): return seen.size() == 2)
+	g.free()
+
+func _kept_and_sent_later() -> void:
+	var g := _games()
+	var seen := _watch(g)
+	g.jwt = _placeholder_jwt("a")
+	g.report_bug("offline", "", "", "", "", SHOT)
+	var conn = await _wait_request("/bugs")
+	var key := str(conn.req.headers.get("idempotency-key"))
+	_respond(conn, 503, '{"error":{"message":"try later"}}')
+	await _until(func(): return seen.size() == 1)
+	_check(seen == ["saved"] and g._saved_bugs() == [key], "kept: %s %s" % [seen, g._saved_bugs()])
+	_check(not FileAccess.get_file_as_string(g._bug_file(key)).contains(g.jwt), "kept: no token on disk")
+	g.free()
+	# The next start, with somebody else signed in: it stays.
+	g = _games()
+	seen = _watch(g)
+	g.jwt = _placeholder_jwt("b")
+	g.send_saved_bug_reports()
+	_check(g._bug_sending.is_empty(), "kept: not sent for another player")
+	# And with the same player.
+	g.jwt = _placeholder_jwt("a")
+	g.send_saved_bug_reports()
+	g.send_saved_bug_reports()
+	conn = await _wait_request("/bugs")
+	_check(conn != null and str(conn.req.headers.get("idempotency-key")) == key, "kept: the same key")
+	_check(str(conn.req.raw).contains(FileAccess.get_file_as_bytes(SHOT).hex_encode()), "kept: with its picture")
+	_respond(conn, 200, '{"data":{"bug_uid":"bug-4"}}')
+	await _until(func(): return seen.size() == 1)
+	_check(seen == ["sent:bug-4"] and g._saved_bugs().is_empty(), "kept: sent once: %s" % [seen])
+	g.free()
+
+func _form() -> void:
+	var g := _games()
+	g.jwt = _placeholder_jwt("a")
+	var form: CanvasLayer = load("res://addons/blazium_games/blazium_bug_form.gd").new()
+	root.add_child(form)
+	var got := []
+	form.sent.connect(func(uid: String): got.append(uid))
+	form.closed.connect(func(): got.append("closed"))
+	await form.open(g, "opened the chest")
+	_check(form.is_open() and paused and form._message.has_focus(), "form: open, the game is paused, the text field has the focus")
+	form._send.pressed.emit()
+	_check(not form._busy, "form: an empty message is not sent")
+	form._message.text = "Cannot leave the room"
+	form._send.pressed.emit()
+	form._send.pressed.emit()
+	var conn = await _wait_request("/bugs")
+	_check(conn != null and not str(conn.req.body).contains("chest") and form._send.disabled, "form: details need the player's yes, and one press is one report")
+	_respond(conn, 422, '{"error":{"message":"Too short"}}')
+	await _until(func(): return not form._busy)
+	_check(form._status.text == "Too short" and form._message.text != "" and not form._send.disabled, "form: a refusal keeps the text")
+	form._send.pressed.emit()
+	conn = await _wait_request("/bugs")
+	g.bug_report_was_saved = true
+	g.bug_reported.emit("an older report")
+	g.bug_report_was_saved = false
+	_check(form._busy and got.is_empty(), "form: an older report does not answer for this one")
+	g._new_login_session()
+	await _until(func(): return not form._busy)
+	_check(form._status.text == form.account_text, "form: a new sign-in does not leave it waiting")
+	_respond(conn, 200, '{"data":{"bug_uid":"bug-8"}}')
+	form._details.button_pressed = true
+	form._send.pressed.emit()
+	conn = await _wait_request("/bugs")
+	_check(conn != null and str(conn.req.body).contains("opened the chest") and str(conn.req.body).contains("engine: "), "form: details are sent")
+	_respond(conn, 200, '{"data":{"bug_uid":"bug-9"}}')
+	await _until(func(): return not form._busy)
+	_check(got == ["bug-9"] and not form._send.visible and form._cancel.has_focus(), "form: thanks the player")
+	form._cancel.pressed.emit()
+	_check(got == ["bug-9", "closed"] and not form.is_open() and not paused, "form: the game goes on")
+	form.free()
+	g.free()
+
+func _until(cond: Callable) -> void:
+	var start := Time.get_ticks_msec()
+	while not cond.call() and Time.get_ticks_msec() - start < WAIT_MS:
+		await process_frame
+
+func _wait_request(marker: String):
+	var start := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - start < WAIT_MS:
+		_poll_net()
+		for c in _conns:
+			if c.replied or c.req == null:
+				continue
+			if str(c.req.path).split("?")[0].ends_with(marker):
+				return c
+		await process_frame
+	return null
+
+func _poll_net() -> void:
+	while _server.is_connection_available():
+		_conns.append({"peer": _server.take_connection(), "buf": PackedByteArray(), "req": null, "replied": false})
+	for c in _conns:
+		if c.replied or c.req != null:
+			continue
+		var peer: StreamPeerTCP = c.peer
+		peer.poll()
+		if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+			continue
+		var available := peer.get_available_bytes()
+		if available <= 0:
+			continue
+		var got: Array = peer.get_data(available)
+		if int(got[0]) != OK:
+			continue
+		var buf: PackedByteArray = c.buf
+		buf.append_array(got[1])
+		c.buf = buf
+		c.req = _parse_request(buf)
+
+func _parse_request(buf: PackedByteArray):
+	var split := buf.hex_encode().find("0d0a0d0a")
+	if split < 0:
+		return null
+	split /= 2
+	var text := buf.slice(0, split).get_string_from_utf8()
+	var lines := text.substr(0, split).split("\r\n")
+	var parts := lines[0].split(" ")
+	if parts.size() < 2:
+		return null
+	var headers := {}
+	for i in range(1, lines.size()):
+		var colon := lines[i].find(":")
+		if colon > 0:
+			headers[lines[i].substr(0, colon).strip_edges().to_lower()] = lines[i].substr(colon + 1).strip_edges()
+	var length := int(headers.get("content-length", "0"))
+	var raw := buf.slice(split + 4)
+	if raw.size() < length:
+		return null
+	return {"method": parts[0], "path": parts[1], "headers": headers, "raw": raw.hex_encode(), "body": raw.get_string_from_ascii()}
+
+func _respond(conn, code: int, body: String) -> void:
+	var reason := "OK" if code < 300 else "Error"
+	var payload := body.to_utf8_buffer()
+	var head := "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % [code, reason, payload.size()]
+	var peer: StreamPeerTCP = conn.peer
+	peer.put_data(head.to_utf8_buffer())
+	peer.put_data(payload)
+	conn.replied = true
