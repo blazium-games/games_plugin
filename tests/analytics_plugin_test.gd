@@ -602,7 +602,7 @@ func _test_all_typed_helpers_and_utf8_sanitization() -> void:
 	g.item_acquired("sword_1", "weapon", 1, "shop")
 	g.item_used("potion_1", "consumable", 2, "boss_fight")
 	g.purchase("usd", 499, "pack_1", "bundle", "store_front", "blazium", "tx-99")
-	g.ad_event("reward_received", "rewarded", "admob", "revive", {"seconds": 30})
+	g.ad_event("reward", "rewarded", "admob", "revive", {"revenue": 0.04, "currency": "usd", "seconds": 30})
 	var nul_bytes := "Save failed".to_utf8_buffer()
 	nul_bytes.append(0)
 	nul_bytes.append_array("retry".to_utf8_buffer())
@@ -618,6 +618,8 @@ func _test_all_typed_helpers_and_utf8_sanitization() -> void:
 	_check(int(level_complete_row["properties"]["attempt"]) == 2, "level_complete auto-tracked 2nd attempt after fail")
 	var purchase_row: Dictionary = g._launch.pending[8]
 	_check(purchase_row["properties"]["currency"] == "USD" and int(purchase_row["properties"]["amount"]) == 499, "purchase uppercases ISO currency and preserves cents")
+	var ad_row: Dictionary = g._launch.pending[9]
+	_check(ad_row["event"] == "ad_event" and ad_row["properties"]["action"] == "reward" and ad_row["properties"]["ad_type"] == "rewarded" and ad_row["properties"]["currency"] == "USD", "ad_event normalizes action, ad_type, and uppercase ISO currency")
 	var screen_row: Dictionary = g._launch.pending[11]
 	_check(screen_row["event"] == "ui_action" and screen_row["properties"]["name"] == "screen_view" and screen_row["properties"]["screen"] == "inventory", "screen maps cleanly to ui_action screen_view")
 	var huge_row: Dictionary = g._launch.pending[16]

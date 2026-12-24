@@ -1908,7 +1908,8 @@ func purchase(currency: String, amount_cents: int, item_id: String, item_type: S
 		props["transaction_id"] = transaction_id.strip_edges()
 	track("purchase", props)
 
-## Records an advertisement lifecycle event.
+## Records an advertisement lifecycle event on every platform (desktop, web, and mobile).
+## Canonical actions: "request", "loaded", "shown", "clicked", "reward", "failed".
 func ad_event(action: String, ad_type: String, network: String = "", placement: String = "", extra: Dictionary = {}) -> void:
 	var act := action.strip_edges().to_lower()
 	var kind := ad_type.strip_edges().to_lower()
@@ -1918,6 +1919,12 @@ func ad_event(action: String, ad_type: String, network: String = "", placement: 
 	var props := extra.duplicate()
 	props["action"] = act
 	props["ad_type"] = kind
+	if props.has("currency"):
+		var cur := str(props["currency"]).strip_edges().to_upper()
+		if cur != "":
+			props["currency"] = cur
+		else:
+			props.erase("currency")
 	if network.strip_edges() != "":
 		props["network"] = network.strip_edges()
 	if placement.strip_edges() != "":
