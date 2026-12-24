@@ -110,6 +110,7 @@ var event_flush_seconds := 30.0
 var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
+var _errors: Node
 var _signed_in_retry_request_id := ""
 var _signed_in_retry_count := 0
 var _device_uid := ""
@@ -122,6 +123,9 @@ var anonymous_analytics := true
 ## When true, record_event/queue_event/track send through the signed-in /private/player/progress route.
 ## Default false routes through the persistent disk queue to /api/v1/public/events without sign-in.
 var use_signed_in_events := false
+## When true, script errors and runs that ended without a clean exit are counted and sent. Off by default.
+## Script errors need Godot 4.5 or newer. They follow the "errors" consent, unclean exits "crashes".
+var report_errors := false
 ## When true, starts and ends an analytics session automatically on _ready(), pause/resume and quit.
 var auto_manage_sessions := false
 ## When true, marks batches with editor_test = true, flushes immediately and prints rejection hints.
@@ -133,6 +137,7 @@ var session_timeout_seconds := 1800
 
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
+const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
 var _analytics := AnalyticsHelper.new()
@@ -180,6 +185,10 @@ func _ready() -> void:
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
 	_forget_legacy_session_file()
 	_install_web_lifecycle_hooks()
+	if not report_errors:
+		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
+	if report_errors:
+		start_error_reports()
 	if auto_manage_sessions and _analytics.has_consent("usage", require_analytics_consent) and not is_using_engine_analytics():
 		start_session()
 		call_deferred("_record_auto_boot_ok")
@@ -1193,8 +1202,42 @@ func set_consent(consent: Variant) -> Dictionary:
 		eng.call("set_consent", bool(updated.get("usage", false)))
 	if not bool(updated.get("usage", false)):
 		_purge_local_analytics_data()
+	_apply_error_consent()
 	consent_changed.emit(updated)
 	return updated
+
+## Starts counting script errors and unclean exits. Runs by itself when report_errors is on.
+## Returns false when it is not needed here: in the editor, in the browser player (the page does it),
+## with Blazium Engine's own collection, or when another node of this kind already does it.
+func start_error_reports() -> bool:
+	if is_instance_valid(_errors):
+		return true
+	if OS.has_feature("editor") and not analytics_test_mode:
+		return false
+	if OS.get_name() == "Web" or not _valid_uid(game_uid) or get_tree().get_first_node_in_group("blazium_errors") != null:
+		return false
+	if Engine.has_singleton("Analytics") and bool(ProjectSettings.get_setting("application/analytics/script_errors", false)):
+		return false
+	_errors = ErrorReporter.new()
+	_errors.add_to_group("blazium_errors")
+	_errors.game_uid = game_uid
+	_errors.build_id = resolve_build_id()
+	_errors.api = _api()
+	_errors.envelope = _analytics.envelope_hints(analytics_test_mode)
+	_errors.engine_version = AnalyticsHelper.engine_version_string()
+	_errors.allowed = has_consent
+	_errors.answered = is_consent_set
+	# The crash reporter of Blazium Engine sees the crash itself.
+	var native: Object = Engine.get_singleton("CrashReporter") if Engine.has_singleton("CrashReporter") else null
+	_errors.watch_exits = native == null or not native.has_method("is_breakpad_enabled") or not bool(native.call("is_breakpad_enabled"))
+	add_child(_errors, false, Node.INTERNAL_MODE_BACK)
+	return true
+
+func _apply_error_consent() -> void:
+	if is_instance_valid(_errors):
+		_errors.refresh_consent()
+	elif not has_consent("errors") or not has_consent("crashes"):
+		ErrorReporter.delete_files()
 
 ## Returns {"status": "unset"|"set", "crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 func get_consent() -> Dictionary:
@@ -1235,6 +1278,7 @@ func delete_my_data() -> Dictionary:
 	if eng != null and eng.has_method("set_consent"):
 		eng.call("set_consent", false)
 	_purge_local_analytics_data()
+	_apply_error_consent()
 	_launch.session = LaunchQueue.new_id()
 	var result := {
 		"ok": true,
@@ -1523,7 +1567,7 @@ func _on_web_visibility_event(args: Array) -> void:
 func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -> void:
 	var clean_name := AnalyticsHelper.clean_text(event_name).strip_edges()
 	if clean_name == "" or clean_name.length() > 128 or clean_name == "crash":
-		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'")
+		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'. Set report_errors to true to report script errors and unclean exits.")
 		return
 	var consent_cat := str(opts.get("consent_category", "usage"))
 	if not has_consent(consent_cat):
@@ -2002,7 +2046,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		var info: Dictionary = entry if typeof(entry) == TYPE_DICTIONARY else {"event": str(entry)}
 		var kind := str(info.get("event", ""))
 		if kind not in ["session_start", "boot_ok", "first_input", "session_end", "quit"]:
-			progress_failed.emit("Choose a launch event. Use the crash reporter for crashes.")
+			progress_failed.emit("Choose a launch event: session_start, boot_ok, first_input, session_end or quit. Set report_errors to true to report script errors and unclean exits.")
 			return
 		var record := {"event": kind, "build_id": resolved_build, "anonymous": anonymous or jwt == ""}
 		if kind == "session_end":

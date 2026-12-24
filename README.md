@@ -52,6 +52,19 @@ $BlaziumGames.currency_earned("gold", 100, "reward", "chest")
 $BlaziumGames.flush_events()
 ```
 
+## Script errors and unclean exits
+
+Turn on `blazium/errors/report` in the project settings, or set `report_errors = true` before the node enters the tree. It is off by default.
+
+- **Script errors** (Godot 4.5 and newer): the file, line, function, call stack and scene. An error in every frame is one entry with a count.
+  - **Debug exports** report every script error, such as a wrong index or a call on `null`.
+  - **Release exports** report `push_error()` and errors the engine prints while a script runs. The engine leaves out the checks for the other script errors there, so they cannot be counted. Turn on `debug/settings/gdscript/always_track_call_stacks`, because without it release exports have no call stack and the entry is dropped.
+- **Unclean exits** (every version): a run that crashed, was ended from outside or lost power is counted at the next start, with its last scene and build. There is no stack.
+- **Not captured:** the stack of a native crash.
+- **Consent:** script errors follow `errors`, unclean exits follow `crashes`. The text of an error is sent only after the player accepted `errors` with `set_consent()`. A no deletes what waits on the device for that choice.
+- **Sending:** once a minute to `POST /api/v1/public/errors`. A batch keeps its id until the service answered, also after a restart, so it counts once.
+- It does nothing in the editor, in the browser player (the page asks the player itself), and with the script error collection of Blazium Engine.
+
 ## Scripted API
 
 `BlaziumSapi.invoke(logic, args, opts)` calls `https://sapi.blazium.online/v1/{game_uid}/{logic}` (`call_logic` is kept as an alias). Results come on `call_completed` and `call_failed`. A signed-in call sends a short-lived token for this game that `BlaziumGames.request_scoped_token("sapi")` asked for; the login token and the Steam session are never sent. A native game asks games_service with its login, or with the Steam session for a Steam-only player. A browser game has no login, so it asks the play origin that served it with `POST /blazium/token`. A 429 or 503 is retried with the same `Idempotency-Key`, and a 401 asks for a fresh token once. Pass `{"anonymous": true}` for logic marked `auth = anonymous`.

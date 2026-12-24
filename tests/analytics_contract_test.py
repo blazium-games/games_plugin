@@ -127,7 +127,8 @@ forbidden_44_plus = [
     (re.compile(r"\bDictionary\s*\["), "typed Dictionary[K, V] requires Godot 4.4+"),
     (re.compile(r"@export_tool_button\b"), "@export_tool_button requires Godot 4.4+"),
     (re.compile(r"\bOS\.add_logger\b"), "OS.add_logger requires Godot 4.5+"),
-    (re.compile(r"\bextends\s+Logger\b"), "Logger class requires Godot 4.5+"),
+    # A string that is compiled at run time, after a check for the class, is fine.
+    (re.compile(r"(?m)^\s*(?:class(?:_name)?\s+\w+\s+)?extends\s+Logger\b"), "Logger class requires Godot 4.5+"),
 ]
 for root in (Path("addons"), Path("examples")):
     for path in root.rglob("*.gd"):
