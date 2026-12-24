@@ -7,6 +7,7 @@ const DISCORD_APP_SETTING := "blazium/discord/application_id"
 const SAPI_CHANNEL_SETTING := "blazium/sapi/channel"
 const ANALYTICS_CONSENT_SETTING := "blazium/analytics/require_user_consent"
 const ANALYTICS_AUTO_SESSIONS_SETTING := "blazium/analytics/auto_sessions"
+const ERRORS_SETTING := "blazium/errors/report"
 
 const GAMES_SCRIPT := "res://addons/blazium_games/blazium_games.gd"
 const CLASS_LINE := "class_name BlaziumGames"
@@ -98,6 +99,13 @@ func _enter_tree() -> void:
 	ProjectSettings.set_initial_value(ANALYTICS_CONSENT_SETTING, false)
 	ProjectSettings.add_property_info({
 		"name": ANALYTICS_CONSENT_SETTING,
+		"type": TYPE_BOOL,
+	})
+	if not ProjectSettings.has_setting(ERRORS_SETTING):
+		ProjectSettings.set_setting(ERRORS_SETTING, false)
+	ProjectSettings.set_initial_value(ERRORS_SETTING, false)
+	ProjectSettings.add_property_info({
+		"name": ERRORS_SETTING,
 		"type": TYPE_BOOL,
 	})
 	if not ProjectSettings.has_setting(ANALYTICS_AUTO_SESSIONS_SETTING):
