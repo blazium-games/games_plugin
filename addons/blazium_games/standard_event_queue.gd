@@ -1,20 +1,32 @@
 extends RefCounted
-## Durable launch events for one project. Player tokens, user IDs and installation
-## IDs are never written here. Acknowledgements refer only to the sent snapshot.
+## Durable analytics and launch event queue for one project.
+## Player tokens, user IDs, device IDs and installation IDs are never written to disk.
+## Acknowledgements refer strictly to the sent snapshot so concurrent appends are preserved.
 
 const BYTE_LIMIT := 5 * 1024 * 1024
 const BATCH_LIMIT := 256 * 1024
 # The authenticated play relay adds its own envelope under a 64 KiB cap.
 const WEB_BATCH_LIMIT := 48 * 1024
+# Browser fetch(..., { keepalive: true }) enforces a 64 KiB body limit.
+const KEEPALIVE_BATCH_LIMIT := 56 * 1024
+const MAX_EVENT_BYTES := 4096
+const MAX_EVENT_FIELDS := 32
+const MAX_OBJECT_DEPTH := 2
+const MAX_BATCH_EVENTS := 100
+const AUTO_FLUSH_COUNT := 50
 const MAX_AGE := 7 * 24 * 3600
 const INTERVAL_MS := 30000
+
+const LAUNCH_EVENTS := ["session_start", "boot_ok", "first_input", "session_end", "quit"]
+const PROTECTED_EVENTS := ["session_start", "boot_ok", "first_input", "session_end", "quit", "purchase"]
+const FORBIDDEN_DISK_KEYS := ["device_uid", "install_id", "user_id"]
 
 var path := ""
 var pending: Array = []
 var busy := false
 var next_send := 0
 var attempts := 0
-var session := Crypto.new().generate_random_bytes(16).hex_encode()
+var session := _random_hex16()
 var _jitter := RandomNumberGenerator.new()
 var _bytes := 0
 var _web_build := ""
@@ -22,8 +34,85 @@ var _waiting_for_web_build := false
 
 static var _build_pattern := RegEx.create_from_string("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z")
 
+static func _random_hex16() -> String:
+	var id := Crypto.new().generate_random_bytes(16).hex_encode().to_lower()
+	if id == "0".repeat(32):
+		id = "1" + id.substr(1)
+	return id
+
+static func new_id(avoid: String = "") -> String:
+	var id := _random_hex16()
+	while id == avoid:
+		id = _random_hex16()
+	return id
+
 static func valid_build_id(value: Variant) -> bool:
 	return typeof(value) == TYPE_STRING and _build_pattern.search(value) != null
+
+static func valid_hex32(value: Variant) -> bool:
+	if typeof(value) != TYPE_STRING:
+		return false
+	var text: String = value
+	return text.length() == 32 and text == text.to_lower() and text != "0".repeat(32) and text.is_valid_hex_number(false)
+
+static func is_launch_event(name: String) -> bool:
+	return name in LAUNCH_EVENTS
+
+static func is_protected_event(row: Dictionary) -> bool:
+	return str(row.get("event", "")) in PROTECTED_EVENTS
+
+static func is_launch_only(batch: Array) -> bool:
+	if batch.is_empty():
+		return false
+	for item in batch:
+		if typeof(item) != TYPE_DICTIONARY or not is_launch_event(str(item.get("event", ""))):
+			return false
+	return true
+
+static func _contains_nul(value: Variant) -> bool:
+	match typeof(value):
+		TYPE_STRING, TYPE_STRING_NAME:
+			return str(value).to_utf8_buffer().has(0)
+		TYPE_DICTIONARY:
+			for k in value.keys():
+				if _contains_nul(k) or _contains_nul(value[k]):
+					return true
+		TYPE_ARRAY:
+			for item in value:
+				if _contains_nul(item):
+					return true
+	return false
+
+static func _has_forbidden_disk_key(value: Variant) -> bool:
+	if typeof(value) == TYPE_DICTIONARY:
+		for k in value.keys():
+			var key := str(k).strip_edges().to_lower()
+			if key in FORBIDDEN_DISK_KEYS:
+				return true
+			if _has_forbidden_disk_key(value[k]):
+				return true
+	elif typeof(value) == TYPE_ARRAY:
+		for item in value:
+			if _has_forbidden_disk_key(item):
+				return true
+	return false
+
+static func _max_depth(value: Variant, depth: int) -> int:
+	if typeof(value) == TYPE_DICTIONARY:
+		var best := depth + 1
+		for child in value.values():
+			var d := _max_depth(child, depth + 1)
+			if d > best:
+				best = d
+		return best
+	if typeof(value) == TYPE_ARRAY:
+		var best := depth + 1
+		for child in value:
+			var d := _max_depth(child, depth + 1)
+			if d > best:
+				best = d
+		return best
+	return depth
 
 func _line_bytes(row: Dictionary) -> int:
 	return JSON.stringify(row).to_utf8_buffer().size() + 1
@@ -34,25 +123,40 @@ func _integer(value: Variant, minimum: int, maximum: int) -> bool:
 func _eligible(row: Dictionary, now: int) -> bool:
 	if not _integer(row.get("client_time"), now - MAX_AGE, now + 300):
 		return false
-	for key in ["event_id", "session_id"]:
-		var value: Variant = row.get(key)
-		if typeof(value) != TYPE_STRING or value.length() != 32 or not value.is_valid_hex_number(false):
-			return false
+	var ev_id: Variant = row.get("event_id")
+	var sess_id: Variant = row.get("session_id")
+	if not valid_hex32(ev_id) or not valid_hex32(sess_id) or str(ev_id) == str(sess_id):
+		return false
 	var build: Variant = row.get("build_id")
 	if not valid_build_id(build):
 		return false
 	if typeof(row.get("anonymous")) != TYPE_BOOL or typeof(row.get("event")) != TYPE_STRING:
 		return false
-	# Only send the six standard fields and the duration, when applicable.
-	# A damaged queue must not forward other fields from disk.
-	match row["event"]:
-		"session_start", "quit":
-			return row.size() == 6
-		"session_end":
-			return row.size() == 7 and _integer(row.get("seconds"), 0, 86400)
-		"boot_ok", "first_input":
-			return row.size() == 7 and _integer(row.get("ms"), 0, 600000)
-	return false
+	var kind: String = str(row["event"]).strip_edges()
+	if kind == "" or kind.length() > 128 or kind == "crash":
+		return false
+	if _has_forbidden_disk_key(row) or _contains_nul(row):
+		return false
+	# Launch rows keep the strict six-or-seven field shape so a damaged queue
+	# never forwards unexpected fields from disk.
+	if kind in LAUNCH_EVENTS:
+		match kind:
+			"session_start", "quit":
+				return row.size() == 6
+			"session_end":
+				return row.size() == 7 and _integer(row.get("seconds"), 0, 86400)
+			"boot_ok", "first_input":
+				return row.size() == 7 and _integer(row.get("ms"), 0, 600000)
+		return false
+	if row.size() > MAX_EVENT_FIELDS:
+		return false
+	if _max_depth(row, 0) > MAX_OBJECT_DEPTH:
+		return false
+	if row.has("properties") and typeof(row["properties"]) != TYPE_DICTIONARY:
+		return false
+	if _line_bytes(row) - 1 > MAX_EVENT_BYTES:
+		return false
+	return true
 
 func open_queue(game_uid: String) -> bool:
 	var target := "user://blazium_launch_%s.jsonl" % game_uid.sha256_text()
@@ -105,27 +209,84 @@ func _replace(rows: Array) -> bool:
 	_bytes = total
 	return true
 
-func append(rows: Array, web: bool = false) -> bool:
-	var now := int(Time.get_unix_time_from_system())
-	var total := _bytes
-	for row in rows:
-		row["event_id"] = Crypto.new().generate_random_bytes(16).hex_encode()
-		row["session_id"] = session
-		row["client_time"] = now
-		total += _line_bytes(row)
-	var offset := 0
-	while offset < pending.size() and (total > BYTE_LIMIT or not _eligible(pending[offset], now)):
-		total -= _line_bytes(pending[offset])
-		offset += 1
+func _evict_to_budget(combined: Array, now: int) -> Array:
+	var kept: Array = []
+	var sizes := PackedInt32Array()
+	var total := 0
+	for row in combined:
+		if typeof(row) != TYPE_DICTIONARY or not _eligible(row, now):
+			continue
+		var sz := _line_bytes(row)
+		kept.append(row)
+		sizes.append(sz)
+		total += sz
+	if total <= BYTE_LIMIT:
+		return kept
+	# Drop free/ordinary events oldest-first before dropping sessions and purchases.
+	var drop_mark: Dictionary = {}
+	for i in kept.size():
+		if total <= BYTE_LIMIT:
+			break
+		if not is_protected_event(kept[i]):
+			drop_mark[i] = true
+			total -= sizes[i]
 	if total > BYTE_LIMIT:
+		for i in kept.size():
+			if total <= BYTE_LIMIT:
+				break
+			if not drop_mark.has(i):
+				drop_mark[i] = true
+				total -= sizes[i]
+	if drop_mark.is_empty():
+		return kept
+	var trimmed: Array = []
+	for i in kept.size():
+		if not drop_mark.has(i):
+			trimmed.append(kept[i])
+	return trimmed
+
+func append(rows: Array, web: bool = false) -> bool:
+	if path == "" or rows.is_empty():
 		return false
-	if offset:
-		return _replace(pending.slice(offset) + rows)
+	var now := int(Time.get_unix_time_from_system())
+	var prepared: Array = []
+	var added_bytes := 0
+	for item in rows:
+		if typeof(item) != TYPE_DICTIONARY:
+			return false
+		var row: Dictionary = item.duplicate(true)
+		var row_session := str(row.get("session_id", ""))
+		if not valid_hex32(row_session):
+			row_session = session
+		row["session_id"] = row_session
+		if not valid_hex32(row.get("event_id", "")) or str(row.get("event_id", "")) == row_session:
+			row["event_id"] = new_id(row_session)
+		if not row.has("client_time"):
+			row["client_time"] = now
+		if not _eligible(row, now):
+			return false
+		added_bytes += _line_bytes(row)
+		prepared.append(row)
+	var total := _bytes + added_bytes
+	var needs_rewrite := total > BYTE_LIMIT
+	if not needs_rewrite and not pending.is_empty() and not _eligible(pending[0], now):
+		needs_rewrite = true
+	if needs_rewrite:
+		var combined: Array = pending.duplicate()
+		combined.append_array(prepared)
+		var trimmed := _evict_to_budget(combined, now)
+		if trimmed.is_empty():
+			return false
+		if not _replace(trimmed):
+			return false
+		if web:
+			_note_web_build(str(prepared[0]["build_id"]))
+		return true
 	var file := FileAccess.open(path, FileAccess.READ_WRITE if FileAccess.file_exists(path) else FileAccess.WRITE)
 	if file == null:
 		return false
 	file.seek_end()
-	for row in rows:
+	for row in prepared:
 		file.store_line(JSON.stringify(row))
 	file.flush()
 	var status := file.get_error()
@@ -134,20 +295,22 @@ func append(rows: Array, web: bool = false) -> bool:
 		path = ""
 		return false
 	_bytes = total
-	if web and not rows.is_empty():
-		var active := str(rows[0]["build_id"])
-		if _web_build != active and not pending.is_empty():
-			attempts = 0
-			next_send = 0
-		_web_build = active
-		_waiting_for_web_build = false
-	pending.append_array(rows)
+	if web:
+		_note_web_build(str(prepared[0]["build_id"]))
+	pending.append_array(prepared)
 	return true
 
-func ready() -> bool:
-	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (not _waiting_for_web_build and attempts == 0 and pending.size() >= 50))
+func _note_web_build(active: String) -> void:
+	if _web_build != active and not pending.is_empty():
+		attempts = 0
+		next_send = 0
+	_web_build = active
+	_waiting_for_web_build = false
 
-func snapshot(device: String, web: bool = false) -> Dictionary:
+func ready() -> bool:
+	return not busy and not pending.is_empty() and (Time.get_ticks_msec() >= next_send or (not _waiting_for_web_build and attempts == 0 and pending.size() >= AUTO_FLUSH_COUNT))
+
+func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}, max_bytes: int = 0) -> Dictionary:
 	if busy or pending.is_empty():
 		return {}
 	var now := int(Time.get_unix_time_from_system())
@@ -157,22 +320,34 @@ func snapshot(device: String, web: bool = false) -> Dictionary:
 	# The play host accepts only its pinned release. Preserve older Web
 	# launches under their original build until it is played again or expires.
 	var build := _web_build if web and _web_build != "" else str(pending[0]["build_id"])
+	var limit := max_bytes if max_bytes > 0 else (WEB_BATCH_LIMIT if web else BATCH_LIMIT)
+	var envelope := {"partial": true, "events": []}
+	for k in envelope_extra.keys():
+		if k != "partial" and k != "events":
+			envelope[k] = envelope_extra[k]
+	var size := JSON.stringify(envelope).to_utf8_buffer().size()
 	var batch: Array = []
-	var size := 26
+	var want_launch := -1
 	for item in pending:
-		if batch.size() >= 100:
+		if batch.size() >= MAX_BATCH_EVENTS:
 			break
 		if str(item["build_id"]) != build:
 			if web:
 				continue
 			break
-		var copy: Dictionary = item.duplicate()
+		if web:
+			var item_is_launch := 1 if is_launch_event(str(item["event"])) else 0
+			if want_launch == -1:
+				want_launch = item_is_launch
+			elif item_is_launch != want_launch:
+				continue
+		var copy: Dictionary = item.duplicate(true)
 		if web:
 			copy["anonymous"] = true
 		elif not bool(copy.get("anonymous", true)) and device != "":
 			copy["device_uid"] = device
-		var row_bytes := _line_bytes(copy)
-		if size + row_bytes > (WEB_BATCH_LIMIT if web else BATCH_LIMIT):
+		var row_bytes := JSON.stringify(copy).to_utf8_buffer().size() + (1 if not batch.is_empty() else 0)
+		if size + row_bytes > limit:
 			break
 		size += row_bytes
 		batch.append(copy)
@@ -182,16 +357,20 @@ func snapshot(device: String, web: bool = false) -> Dictionary:
 			next_send = Time.get_ticks_msec() + INTERVAL_MS
 		return {}
 	busy = true
-	return {"partial": true, "events": batch}
+	envelope["events"] = batch
+	return envelope
 
 static func bridge_request(batch: Array) -> Dictionary:
 	return {"launch_batch": true, "events": batch, "build_id": batch[0]["build_id"], "partial": true}
 
-func retry() -> void:
+func retry(retry_after_sec: float = 0.0) -> void:
 	busy = false
 	var wait_ms := 1000 << mini(attempts, 8)
 	attempts = mini(attempts + 1, 8)
-	next_send = Time.get_ticks_msec() + wait_ms + _jitter.randi_range(0, wait_ms / 2)
+	var delay_ms := wait_ms + _jitter.randi_range(0, wait_ms / 2)
+	if retry_after_sec > 0.0:
+		delay_ms = maxi(delay_ms, int(clampf(retry_after_sec, 0.0, 3600.0) * 1000.0))
+	next_send = Time.get_ticks_msec() + delay_ms
 
 func acknowledge(batch: Array, reply: Dictionary) -> bool:
 	if reply.get("ok") != true or typeof(reply.get("rejected")) != TYPE_ARRAY:

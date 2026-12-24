@@ -173,18 +173,19 @@ func _page_call(method: String, params: Dictionary = {}) -> Dictionary:
 
 func send_action(action_id: String, params: Dictionary = {}) -> String:
 	if OS.get_name() == "Web":
-		var res: Dictionary = await _page_call("lobby.send", {"action_id": action_id, "params": params, "lobby": _lobby_id})
-		if not bool(res.get("ok", false)):
-			var err = res.get("error", {})
-			var code := str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST"
-			action_refused.emit(action_id, code, code)
-			return ""
-		var data = res.get("data", {})
-		return str(data.get("request_id", "")) if typeof(data) == TYPE_DICTIONARY else ""
+		_send_action_web(action_id, params)
+		return ""
 	if _lobby_id == "" or not is_open():
 		action_refused.emit(action_id, "NO_LOBBY", "Join a lobby first")
 		return ""
 	return _send("game_action", {"action_id": action_id, "params": params}, _lobby_id, action_id)
+
+func _send_action_web(action_id: String, params: Dictionary) -> void:
+	var res: Dictionary = await _page_call("lobby.send", {"action_id": action_id, "params": params, "lobby": _lobby_id})
+	if not bool(res.get("ok", false)):
+		var err = res.get("error", {})
+		var code := str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST"
+		action_refused.emit(action_id, code, code)
 
 ## The host starts the match. The script decides what that means; it usually calls lobby:set_state("in_game").
 func start_game(params: Dictionary = {}) -> String:

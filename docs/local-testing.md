@@ -1,7 +1,26 @@
 # Local testing
 
-`games_plugin` is GDScript. It has no binary and it does not load the native library.
+`games_plugin` is pure GDScript (Godot 4.3+). It has no binary and does not load the native library.
 
-Copy `addons/blazium_games` into a Godot project, enable the plugin, and set `blazium/game/game_uid` to the game id. The addon signs in, then uses that session for the lobby and for peer connections. The same node covers Steam sign-in, bug reports, ownership, achievements, stats, events, presence, patch notices, item transfer, and server progress.
+Copy `addons/blazium_games` into a Godot project, enable the plugin, and set `blazium/game/game_uid` to the game id. You can also open `examples/analytics_demo.tscn` to exercise the analytics, session, and consent helpers interactively.
 
-`server_progress` is the only call that uses `await`. Every other call returns through a signal.
+## Contract tests (Python)
+
+```sh
+python tests/lobby_contract_test.py
+python tests/sapi_contract_test.py
+python tests/service_contract_test.py
+python tests/analytics_contract_test.py
+```
+
+## Headless Godot / Blazium tests
+
+Run from this repository root with Godot 4.3+ or Blazium Engine:
+
+```sh
+godot --headless --path . --import --quit
+godot --headless --path . --script res://tests/launch_queue_test.gd
+godot --headless --path . --script res://tests/analytics_plugin_test.gd
+godot --headless --path . --script res://tests/event_flush_account_test.gd
+godot --headless --path . --script res://tests/account_reply_generation_test.gd
+```

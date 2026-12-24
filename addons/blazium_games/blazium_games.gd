@@ -30,12 +30,17 @@ signal patch_notices_failed(message: String)
 signal item_completed(body: Dictionary)
 signal item_failed(message: String)
 signal events_flushed(count: int)
+## The player updated analytics/telemetry consent choices.
+signal consent_changed(consent: Dictionary)
+## Local analytics data was cleared (and any remote deletion request finished).
+signal analytics_data_deleted(result: Dictionary)
 ## The guest session this game held was merged into the account that just signed in. status is
 ## done, pending, skipped or none; guest_id is the guest that was merged.
 signal guest_merged(status: String, guest_id: String)
 
 const DEVICE_FILE := "user://blazium_device.cfg"
 const MAX_QUEUED_EVENTS := 500
+const SIGNED_IN_BATCH_LIMIT := 60 * 1024
 const LOGIN_URL := "wss://login.blazium.online/api/v1/connect"
 const API := "https://api.blazium.online/api/v1"
 
@@ -100,15 +105,51 @@ var _reporting := true
 var login_timeout := 120.0
 var _login_elapsed := 0.0
 var _session_expired_sent := false
-## Seconds between automatic sends of queue_event. 0 sends only on flush_events or a full queue.
+## Seconds between automatic sends of signed-in queue_event batches. 0 sends only on flush_events or a full queue.
 var event_flush_seconds := 30.0
 var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
+var _signed_in_retry_request_id := ""
+var _signed_in_retry_count := 0
 var _device_uid := ""
+## Optional build ID override. When empty, resolved automatically from .blazium-build.yml or ProjectSettings.
+var analytics_build_id: String = ""
+## When true, no analytics files are created and no events are queued until set_consent() accepts usage.
+var require_analytics_consent := false
+## When true (default), public analytics events omit device identifiers.
+var anonymous_analytics := true
+## When true, record_event/queue_event/track send through the signed-in /private/player/progress route.
+## Default false routes through the persistent disk queue to /api/v1/public/events without sign-in.
+var use_signed_in_events := false
+## When true, starts and ends an analytics session automatically on _ready(), pause/resume and quit.
+var auto_manage_sessions := false
+## When true, marks batches with editor_test = true, flushes immediately and prints rejection hints.
+var analytics_test_mode := false
+## When true and Blazium Engine's built-in Analytics singleton is active, delegate to it and never send twice.
+var prefer_engine_analytics := true
+## Pause duration (seconds) after which resuming starts a new analytics session (30 minutes by default).
+var session_timeout_seconds := 1800
+
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
+const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
+var _analytics := AnalyticsHelper.new()
+var _global_fields := {}
+var _config_version := ""
+var _test_version := ""
+var _session_active := false
+var _session_build_id := ""
+var _session_start_msec := 0
+var _session_start_unix := 0
+var _session_last_touch_unix := 0
+var _session_paused_unix := 0
+var _session_touch_accum := 0.0
+var _boot_ok_sent := false
+var _first_input_sent := false
+var _web_lifecycle_hooked := false
+var _web_hide_cb
 ## The guest Scripted API token request_scoped_token("sapi") last returned, sent once with the next
 ## sign-in so the guest's progress follows the player. It is a secret: never logged, saved or emitted.
 ## It outlives forget_scoped_tokens (start_login clears the cache first) and is dropped when a login completes.
@@ -124,17 +165,31 @@ static var session_epoch := 0
 
 func _ready() -> void:
 	add_to_group("blazium_games")
-	game_uid = str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
+	if game_uid == "":
+		game_uid = str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
+	if analytics_build_id == "":
+		analytics_build_id = str(ProjectSettings.get_setting("blazium/game/build_id", "")).strip_edges()
+	if not require_analytics_consent:
+		if ProjectSettings.has_setting("blazium/analytics/require_user_consent"):
+			require_analytics_consent = bool(ProjectSettings.get_setting("blazium/analytics/require_user_consent", false))
+		elif ProjectSettings.has_setting("application/analytics/require_user_consent"):
+			require_analytics_consent = bool(ProjectSettings.get_setting("application/analytics/require_user_consent", false))
+	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
+		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
 	_forget_legacy_session_file()
+	_install_web_lifecycle_hooks()
+	if auto_manage_sessions and _analytics.has_consent("usage", require_analytics_consent) and not is_using_engine_analytics():
+		start_session()
+		call_deferred("_record_auto_boot_ok")
 
 ## Ends everything the previous account opened through the other nodes. Runs before anything else in
 ## logout, start_login and restore, so a lobby or relay list cannot outlive the login it was made with.
 func _end_account_session() -> void:
-	if OS.get_name() == "Web":
-		clear_standard_events()
 	session_epoch += 1
 	forget_scoped_tokens()
 	_event_queue.clear()
+	_signed_in_retry_request_id = ""
+	_signed_in_retry_count = 0
 	var tree := get_tree()
 	if tree == null:
 		return
@@ -239,6 +294,7 @@ func _process(delta: float) -> void:
 	_tick_refresh(delta)
 	_tick_events(delta)
 	_tick_launch_events()
+	_tick_analytics_session(delta)
 	if _socket == null:
 		return
 	_socket.poll()
@@ -480,13 +536,17 @@ func logout() -> void:
 func _new_login_session() -> void:
 	# A public request contains no bearer token. Let its response finish,
 	# but reserve the old queue and callbacks for that sign-in alone.
+	var prev_session := _launch.session
 	_launch_http = null
 	_launch = LaunchQueue.new()
+	_launch.session = prev_session
 	_login_gen += 1
 	_refreshing = false
 	_refresh_clock = 0.0
 	# A batch still in flight belongs to the previous login; its reply is dropped unseen.
 	_event_flushing = false
+	_signed_in_retry_request_id = ""
+	_signed_in_retry_count = 0
 
 ## Wraps a request_completed handler for a request made for the signed-in account. Call it in the
 ## same frame the request is sent: it records that sign-in (the login, and the Steam session when the
@@ -1092,11 +1152,648 @@ func set_stat(slug: String, value: int) -> void:
 		return
 	_progress({"game_id": game_uid, "kind": "stat", "slug": slug, "value": value})
 
-## Records one custom event for the signed-in player. The event must be registered for the game
-## (set_funnels) with the client writer. fields is at most 4 KiB of JSON.
+## ---- Analytics, typed events, sessions and consent -----------------------------------------------
+
+## Override in tests to inject a mock Blazium Engine Analytics singleton.
+func _engine_analytics_singleton() -> Object:
+	if Engine.has_singleton("Analytics"):
+		return Engine.get_singleton("Analytics")
+	return null
+
+## True when running on Blazium Engine with its built-in Analytics module enabled.
+## When true, all plugin analytics calls delegate to that singleton so events are never sent twice.
+func is_using_engine_analytics() -> bool:
+	if not prefer_engine_analytics:
+		return false
+	var eng := _engine_analytics_singleton()
+	if eng == null:
+		return false
+	if bool(ProjectSettings.get_setting("application/analytics/enabled", false)):
+		return true
+	if eng.has_method("is_enabled") and bool(eng.call("is_enabled")):
+		return true
+	return false
+
+## Resolves the build ID automatically from explicit override, node property, .blazium-build.yml,
+## ProjectSettings (blazium/game/build_id, application/analytics/build_id, application/config/version),
+## or Blazium Engine's Analytics singleton.
+func resolve_build_id(explicit: String = "") -> String:
+	return _analytics.resolve_build_id(explicit, analytics_build_id, _engine_analytics_singleton())
+
+## Sets analytics/telemetry consent and persists the choice under user://.
+## Accepts a bool (applies to all four categories) or a Dictionary with any of:
+## {"crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
+## Declining "usage" immediately removes the local event queue, install ID file, and local analytics state.
+func set_consent(consent: Variant) -> Dictionary:
+	var updated := _analytics.set_consent(consent)
+	var eng := _engine_analytics_singleton()
+	if eng != null and eng.has_method("set_consent"):
+		eng.call("set_consent", bool(updated.get("usage", false)))
+	if not bool(updated.get("usage", false)):
+		_purge_local_analytics_data()
+	consent_changed.emit(updated)
+	return updated
+
+## Returns {"status": "unset"|"set", "crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
+func get_consent() -> Dictionary:
+	return _analytics.get_consent()
+
+## True when consent allows the given category ("usage", "errors", "performance", "crashes").
+func has_consent(category: String = "usage") -> bool:
+	return _analytics.has_consent(category, require_analytics_consent)
+
+## True once set_consent() has stored an explicit choice on this device.
+func is_consent_set() -> bool:
+	return _analytics.is_consent_set()
+
+func _purge_local_analytics_data() -> void:
+	_session_active = false
+	_device_uid = ""
+	if FileAccess.file_exists(DEVICE_FILE):
+		DirAccess.remove_absolute(DEVICE_FILE)
+	_analytics.clear_state()
+	clear_analytics_queue()
+
+## Deletes the local install ID, queued events, and local analytics state, and rotates the session ID.
+func reset_install_id() -> bool:
+	var eng := _engine_analytics_singleton()
+	if eng != null and eng.has_method("reset_install_id"):
+		eng.call("reset_install_id")
+	_purge_local_analytics_data()
+	_launch.session = LaunchQueue.new_id()
+	return not FileAccess.file_exists(DEVICE_FILE)
+
+## Withdraws usage consent, clears all local analytics files/queues/IDs, and notifies listeners.
+func delete_my_data() -> Dictionary:
+	var had_install_id := FileAccess.file_exists(DEVICE_FILE) or _device_uid != ""
+	var eng := _engine_analytics_singleton()
+	if eng != null and eng.has_method("reset_install_id"):
+		eng.call("reset_install_id")
+	_analytics.set_consent(false)
+	if eng != null and eng.has_method("set_consent"):
+		eng.call("set_consent", false)
+	_purge_local_analytics_data()
+	_launch.session = LaunchQueue.new_id()
+	var result := {
+		"ok": true,
+		"local_cleared": true,
+		"had_install_id": had_install_id,
+		"consent": _analytics.get_consent(),
+	}
+	consent_changed.emit(result["consent"])
+	analytics_data_deleted.emit(result)
+	return result
+
+## Sets custom fields merged into every subsequent analytics event (for example difficulty or character).
+func set_global_fields(fields: Dictionary) -> void:
+	_global_fields = AnalyticsHelper.sanitize_properties(fields)
+
+func get_global_fields() -> Dictionary:
+	return _global_fields.duplicate()
+
+func clear_global_fields() -> void:
+	_global_fields.clear()
+
+## Sets the player's cohort or A/B test group attached to subsequent analytics events.
+func set_player_group(group: String, experiment: String = "", variant: String = "") -> void:
+	var clean_group := AnalyticsHelper.clean_text(group).strip_edges()
+	var clean_exp := AnalyticsHelper.clean_text(experiment).strip_edges()
+	var clean_var := AnalyticsHelper.clean_text(variant).strip_edges()
+	if clean_exp != "" and clean_var != "":
+		_test_version = "%s:%s" % [clean_exp, clean_var]
+	elif clean_var != "":
+		_test_version = clean_var
+	else:
+		_test_version = clean_group
+	if clean_group != "":
+		_global_fields["player_group"] = clean_group
+	else:
+		_global_fields.erase("player_group")
+	if clean_exp != "":
+		_global_fields["experiment"] = clean_exp
+	else:
+		_global_fields.erase("experiment")
+	if clean_var != "":
+		_global_fields["variant"] = clean_var
+	else:
+		_global_fields.erase("variant")
+
+## Sets the remote configuration version attached to subsequent analytics events.
+func set_config_version(version: String) -> void:
+	_config_version = AnalyticsHelper.clean_text(version).strip_edges()
+
+func get_session_id() -> String:
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("get_resolved_config"):
+			var cfg = eng.call("get_resolved_config")
+			if typeof(cfg) == TYPE_DICTIONARY and str(cfg.get("session_id", "")) != "":
+				return str(cfg["session_id"])
+	return _launch.session
+
+func get_device_stats() -> Dictionary:
+	return _analytics.get_device_stats()
+
+func _can_persist_local_state() -> bool:
+	return has_consent("usage")
+
+func _analytics_anonymous(opts: Dictionary = {}) -> bool:
+	if opts.has("anonymous"):
+		return bool(opts["anonymous"])
+	return anonymous_analytics or not _analytics.can_create_install_id()
+
+## Starts a new analytics session. If the previous run closed unexpectedly without sending session_end,
+## emits that previous session's session_end using its last known timestamp before starting the new one.
+func start_session(explicit_build_id: String = "") -> String:
+	if not has_consent("usage"):
+		return ""
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("get_resolved_config"):
+			var cfg = eng.call("get_resolved_config")
+			if typeof(cfg) == TYPE_DICTIONARY:
+				return str(cfg.get("session_id", _launch.session))
+		return _launch.session
+	var resolved_build := resolve_build_id(explicit_build_id)
+	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build):
+		progress_failed.emit("Set game_uid and a valid build ID before starting a session")
+		return ""
+	var can_persist := _can_persist_local_state()
+	var unclosed := _analytics.pop_unclosed_session(can_persist)
+	var rows: Array = []
+	if not unclosed.is_empty():
+		rows.append({
+			"event": "session_end",
+			"build_id": str(unclosed["build_id"]),
+			"session_id": str(unclosed["session_id"]),
+			"client_time": int(unclosed["client_time"]),
+			"seconds": int(unclosed["seconds"]),
+			"anonymous": bool(unclosed["anonymous"]),
+		})
+	var sid := LaunchQueue.new_id(_device_uid)
+	_launch.session = sid
+	var now_unix := int(Time.get_unix_time_from_system())
+	_session_active = true
+	_session_build_id = resolved_build
+	_session_start_msec = Time.get_ticks_msec()
+	_session_start_unix = now_unix
+	_session_last_touch_unix = now_unix
+	_session_paused_unix = 0
+	_session_touch_accum = 0.0
+	var anon := _analytics_anonymous()
+	_analytics.mark_session_open(sid, resolved_build, now_unix, anon, can_persist)
+	rows.append({
+		"event": "session_start",
+		"build_id": resolved_build,
+		"session_id": sid,
+		"client_time": now_unix,
+		"anonymous": anon,
+	})
+	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+		if _launch.ready() or analytics_test_mode:
+			flush_standard_events()
+	return sid
+
+## Ends the active analytics session, records its duration on disk, and starts an asynchronous flush.
+func end_session(reason: String = "") -> void:
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("flush"):
+			eng.call("flush")
+		return
+	if not _session_active:
+		return
+	_session_active = false
+	var now_unix := int(Time.get_unix_time_from_system())
+	var elapsed := clampi(int((Time.get_ticks_msec() - _session_start_msec) / 1000), 0, 86400)
+	var delta_play := maxi(0, now_unix - _session_last_touch_unix)
+	_analytics.mark_session_closed(delta_play, _can_persist_local_state())
+	if not has_consent("usage") or not _valid_uid(game_uid):
+		return
+	var resolved_build := _session_build_id if LaunchQueue.valid_build_id(_session_build_id) else resolve_build_id()
+	var rows: Array = [{
+		"event": "session_end",
+		"build_id": resolved_build,
+		"session_id": _launch.session,
+		"client_time": now_unix,
+		"seconds": elapsed,
+		"anonymous": _analytics_anonymous(),
+	}]
+	if reason == "quit":
+		rows.append({
+			"event": "quit",
+			"build_id": resolved_build,
+			"session_id": _launch.session,
+			"client_time": now_unix,
+			"anonymous": _analytics_anonymous(),
+		})
+	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+		if is_inside_tree():
+			flush_standard_events(reason == "quit" and OS.get_name() == "Web")
+
+func _record_auto_boot_ok() -> void:
+	if _boot_ok_sent or not _session_active or not has_consent("usage") or is_using_engine_analytics():
+		return
+	_boot_ok_sent = true
+	var resolved_build := _session_build_id if LaunchQueue.valid_build_id(_session_build_id) else resolve_build_id()
+	record_standard_batch(resolved_build, [{"event": "boot_ok", "ms": Time.get_ticks_msec()}], _analytics_anonymous())
+
+func _input(_event: InputEvent) -> void:
+	if not auto_manage_sessions or _first_input_sent or not _session_active or not has_consent("usage") or is_using_engine_analytics():
+		return
+	_first_input_sent = true
+	var resolved_build := _session_build_id if LaunchQueue.valid_build_id(_session_build_id) else resolve_build_id()
+	record_standard_batch(resolved_build, [{"event": "first_input", "ms": Time.get_ticks_msec()}], _analytics_anonymous())
+
+func _tick_analytics_session(delta: float) -> void:
+	if not _session_active or is_using_engine_analytics():
+		return
+	_session_touch_accum += delta
+	if _session_touch_accum >= 30.0:
+		_session_touch_accum = 0.0
+		var now_unix := int(Time.get_unix_time_from_system())
+		var added := maxi(0, now_unix - _session_last_touch_unix)
+		_session_last_touch_unix = now_unix
+		_analytics.touch_session(now_unix, added, _can_persist_local_state())
+
+## Simulates or handles an app pause/resume transition. Exposed cleanly so tests can exercise
+## 30-minute pause session rollover without waiting in real time.
+func _handle_session_pause(now_unix: int) -> void:
+	_session_paused_unix = now_unix
+	if _session_active:
+		var added := maxi(0, now_unix - _session_last_touch_unix)
+		_session_last_touch_unix = now_unix
+		_analytics.touch_session(now_unix, added, _can_persist_local_state())
+	if is_inside_tree():
+		flush_standard_events(OS.get_name() == "Web")
+
+func _handle_session_resume(now_unix: int) -> void:
+	if _session_paused_unix <= 0:
+		return
+	var paused_for := now_unix - _session_paused_unix
+	_session_paused_unix = 0
+	if _session_active and session_timeout_seconds > 0 and paused_for >= session_timeout_seconds:
+		var prev_build := _session_build_id
+		end_session()
+		start_session(prev_build)
+
+func _notification(what: int) -> void:
+	match what:
+		NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT:
+			if _session_active or not _launch.pending.is_empty():
+				_handle_session_pause(int(Time.get_unix_time_from_system()))
+		NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN:
+			_handle_session_resume(int(Time.get_unix_time_from_system()))
+		NOTIFICATION_WM_CLOSE_REQUEST:
+			if _session_active:
+				end_session("quit" if auto_manage_sessions else "")
+			elif not _launch.pending.is_empty() and is_inside_tree():
+				flush_standard_events(OS.get_name() == "Web")
+		NOTIFICATION_EXIT_TREE:
+			if _session_active:
+				_session_active = false
+				var now_unix := int(Time.get_unix_time_from_system())
+				var elapsed := clampi(int((Time.get_ticks_msec() - _session_start_msec) / 1000), 0, 86400)
+				_analytics.mark_session_closed(maxi(0, now_unix - _session_last_touch_unix), _can_persist_local_state())
+				if has_consent("usage") and _valid_uid(game_uid) and not is_using_engine_analytics():
+					var resolved_build := _session_build_id if LaunchQueue.valid_build_id(_session_build_id) else resolve_build_id()
+					var rows: Array = [{
+						"event": "session_end",
+						"build_id": resolved_build,
+						"session_id": _launch.session,
+						"client_time": now_unix,
+						"seconds": elapsed,
+						"anonymous": _analytics_anonymous(),
+					}]
+					if auto_manage_sessions:
+						rows.append({
+							"event": "quit",
+							"build_id": resolved_build,
+							"session_id": _launch.session,
+							"client_time": now_unix,
+							"anonymous": _analytics_anonymous(),
+						})
+					if _open_launch_queue():
+						_launch.append(rows, OS.get_name() == "Web")
+			if OS.get_name() == "Web" and not _launch.pending.is_empty():
+				_flush_web_keepalive()
+
+func _install_web_lifecycle_hooks() -> void:
+	if _web_lifecycle_hooked or OS.get_name() != "Web" or not Engine.has_singleton("JavaScriptBridge"):
+		return
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return
+	_web_lifecycle_hooked = true
+	_web_hide_cb = bridge.create_callback(Callable(self, "_on_web_visibility_event"))
+	var win = bridge.get_interface("window")
+	if win != null:
+		win.__blaziumAnalyticsLifecycle = _web_hide_cb
+		bridge.eval(
+			"(function(){if(window.__blaziumAnalyticsBound)return;window.__blaziumAnalyticsBound=true;"
+			+ "document.addEventListener('visibilitychange',function(){if(window.__blaziumAnalyticsLifecycle)window.__blaziumAnalyticsLifecycle(document.visibilityState||'hidden');});"
+			+ "window.addEventListener('pagehide',function(){if(window.__blaziumAnalyticsLifecycle)window.__blaziumAnalyticsLifecycle('pagehide');});})();",
+			true
+		)
+
+func _on_web_visibility_event(args: Array) -> void:
+	var state := str(args[0]) if args.size() > 0 else "hidden"
+	var now_unix := int(Time.get_unix_time_from_system())
+	if state == "visible":
+		_handle_session_resume(now_unix)
+	elif state == "pagehide":
+		if _session_active:
+			end_session("quit" if auto_manage_sessions else "")
+		_flush_web_keepalive()
+	else:
+		_handle_session_pause(now_unix)
+
+## Records a free or custom analytics event using the persistent disk queue and /api/v1/public/events
+## (no sign-in or paid plan required). Pass opts = {"signed_in": true} to use the signed-in progress route.
+func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -> void:
+	var clean_name := AnalyticsHelper.clean_text(event_name).strip_edges()
+	if clean_name == "" or clean_name.length() > 128 or clean_name == "crash":
+		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'")
+		return
+	var consent_cat := str(opts.get("consent_category", "usage"))
+	if not has_consent(consent_cat):
+		return
+	var explicit_build := str(opts.get("build_id", ""))
+	if bool(opts.get("signed_in", use_signed_in_events)):
+		_queue_signed_in_event(clean_name, fields, explicit_build)
+		return
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("track"):
+			var merged := _global_fields.duplicate()
+			for k in fields.keys():
+				merged[k] = fields[k]
+			if _config_version != "":
+				merged["config_version"] = _config_version
+			if _test_version != "":
+				merged["test_version"] = _test_version
+			eng.call("track", clean_name, AnalyticsHelper.sanitize_properties(merged))
+		return
+	var resolved_build := resolve_build_id(explicit_build)
+	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build):
+		progress_failed.emit("Set game_uid and a valid build ID before tracking events")
+		return
+	var anon := _analytics_anonymous(opts)
+	var row := AnalyticsHelper.build_event_row(
+		clean_name,
+		fields,
+		resolved_build,
+		_launch.session,
+		anon,
+		_global_fields,
+		_config_version,
+		_test_version
+	)
+	if not _open_launch_queue() or not _launch.append([row], OS.get_name() == "Web"):
+		progress_failed.emit("Could not save analytics event on this device")
+		return
+	if _launch.ready() or analytics_test_mode:
+		flush_standard_events()
+
+## Records the start of a level and increments the local per-level attempt counter.
+func level_start(level: String, extra: Dictionary = {}) -> void:
+	var lvl := level.strip_edges()
+	if lvl == "":
+		progress_failed.emit("level_start requires a non-empty level name")
+		return
+	if not has_consent("usage"):
+		return
+	var props := extra.duplicate()
+	props["level"] = lvl
+	var attempt := _analytics.begin_level(lvl, _can_persist_local_state())
+	if not props.has("attempt"):
+		props["attempt"] = attempt
+	track("level_start", props)
+
+## Records a completed level with optional score, auto-filled attempt count and elapsed seconds.
+func level_complete(level: String, score: Variant = null, extra: Dictionary = {}) -> void:
+	var lvl := level.strip_edges()
+	if lvl == "":
+		progress_failed.emit("level_complete requires a non-empty level name")
+		return
+	if not has_consent("usage"):
+		return
+	var props := extra.duplicate()
+	props["level"] = lvl
+	if score != null:
+		props["score"] = score
+	var stats := _analytics.finish_level(lvl, true, _can_persist_local_state())
+	if not props.has("attempt"):
+		props["attempt"] = int(stats["attempt"])
+	if not props.has("seconds") and int(stats["seconds"]) >= 0:
+		props["seconds"] = int(stats["seconds"])
+	track("level_complete", props)
+
+## Records a failed level attempt with optional score and reason.
+func level_fail(level: String, score: Variant = null, reason: String = "", extra: Dictionary = {}) -> void:
+	var lvl := level.strip_edges()
+	if lvl == "":
+		progress_failed.emit("level_fail requires a non-empty level name")
+		return
+	if not has_consent("usage"):
+		return
+	var props := extra.duplicate()
+	props["level"] = lvl
+	if score != null:
+		props["score"] = score
+	if reason.strip_edges() != "":
+		props["reason"] = reason.strip_edges()
+	var stats := _analytics.finish_level(lvl, false, _can_persist_local_state())
+	if not props.has("attempt"):
+		props["attempt"] = int(stats["attempt"])
+	if not props.has("seconds") and int(stats["seconds"]) >= 0:
+		props["seconds"] = int(stats["seconds"])
+	track("level_fail", props)
+
+## Records virtual currency earned. amount must be greater than 0.
+func currency_earned(currency: String, amount: float, item_type: String = "", item_id: String = "", extra: Dictionary = {}) -> void:
+	var cur := currency.strip_edges()
+	if cur == "" or amount <= 0.0:
+		progress_failed.emit("currency_earned requires a currency name and amount > 0")
+		return
+	var props := extra.duplicate()
+	props["currency"] = cur
+	props["amount"] = int(amount) if amount == float(int(amount)) else amount
+	if item_type.strip_edges() != "":
+		props["item_type"] = item_type.strip_edges()
+	if item_id.strip_edges() != "":
+		props["item_id"] = item_id.strip_edges()
+	track("currency_earned", props)
+
+## Records virtual currency spent. amount must be greater than 0.
+func currency_spent(currency: String, amount: float, item_type: String = "", item_id: String = "", extra: Dictionary = {}) -> void:
+	var cur := currency.strip_edges()
+	if cur == "" or amount <= 0.0:
+		progress_failed.emit("currency_spent requires a currency name and amount > 0")
+		return
+	var props := extra.duplicate()
+	props["currency"] = cur
+	props["amount"] = int(amount) if amount == float(int(amount)) else amount
+	if item_type.strip_edges() != "":
+		props["item_type"] = item_type.strip_edges()
+	if item_id.strip_edges() != "":
+		props["item_id"] = item_id.strip_edges()
+	track("currency_spent", props)
+
+## Records acquiring an item.
+func item_acquired(item_id: String, item_type: String = "", amount: int = 1, source: String = "", extra: Dictionary = {}) -> void:
+	var id := item_id.strip_edges()
+	if id == "":
+		progress_failed.emit("item_acquired requires a non-empty item_id")
+		return
+	var props := extra.duplicate()
+	props["item_id"] = id
+	if item_type.strip_edges() != "":
+		props["item_type"] = item_type.strip_edges()
+	if amount > 0:
+		props["amount"] = amount
+	if source.strip_edges() != "":
+		props["source"] = source.strip_edges()
+	track("item_acquired", props)
+
+## Records using or consuming an item.
+func item_used(item_id: String, item_type: String = "", amount: int = 1, source: String = "", extra: Dictionary = {}) -> void:
+	var id := item_id.strip_edges()
+	if id == "":
+		progress_failed.emit("item_used requires a non-empty item_id")
+		return
+	var props := extra.duplicate()
+	props["item_id"] = id
+	if item_type.strip_edges() != "":
+		props["item_type"] = item_type.strip_edges()
+	if amount > 0:
+		props["amount"] = amount
+	if source.strip_edges() != "":
+		props["source"] = source.strip_edges()
+	track("item_used", props)
+
+## Records a real-money purchase with ISO 4217 currency code and integer amount in cents.
+## Purchases are prioritized over ordinary free events if the local 5 MiB queue fills up.
+func purchase(currency: String, amount_cents: int, item_id: String, item_type: String = "", place: String = "", store: String = "", transaction_id: String = "", extra: Dictionary = {}) -> void:
+	var iso := AnalyticsHelper.valid_iso_currency(currency)
+	var id := item_id.strip_edges()
+	if iso == "" or amount_cents <= 0 or id == "":
+		progress_failed.emit("purchase requires a 3-letter ISO currency, amount_cents > 0 and item_id")
+		return
+	var props := extra.duplicate()
+	props["currency"] = iso
+	props["amount"] = amount_cents
+	props["item_id"] = id
+	if item_type.strip_edges() != "":
+		props["item_type"] = item_type.strip_edges()
+	if place.strip_edges() != "":
+		props["place"] = place.strip_edges()
+	if store.strip_edges() != "":
+		props["store"] = store.strip_edges()
+	if transaction_id.strip_edges() != "":
+		props["transaction_id"] = transaction_id.strip_edges()
+	track("purchase", props)
+
+## Records an advertisement lifecycle event.
+func ad_event(action: String, ad_type: String, network: String = "", placement: String = "", extra: Dictionary = {}) -> void:
+	var act := action.strip_edges().to_lower()
+	var kind := ad_type.strip_edges().to_lower()
+	if act == "" or kind == "":
+		progress_failed.emit("ad_event requires non-empty action and ad_type")
+		return
+	var props := extra.duplicate()
+	props["action"] = act
+	props["ad_type"] = kind
+	if network.strip_edges() != "":
+		props["network"] = network.strip_edges()
+	if placement.strip_edges() != "":
+		props["placement"] = placement.strip_edges()
+	track("ad_event", props)
+
+## Records a handled game error with severity ("debug", "info", "warning", "error", "critical").
+## Respects the "errors" consent category.
+func error_event(severity: String, message: String, where: String = "", extra: Dictionary = {}) -> void:
+	var sev := AnalyticsHelper.valid_severity(severity)
+	var msg := message.strip_edges()
+	if sev == "" or msg == "":
+		progress_failed.emit("error_event requires severity (debug/info/warning/error/critical) and message")
+		return
+	var props := extra.duplicate()
+	props["severity"] = sev
+	props["message"] = msg
+	if where.strip_edges() != "":
+		props["where"] = where.strip_edges()
+	track("error_event", props, {"consent_category": "errors"})
+
+## Records navigating to a named screen (stored as standard ui_action with name="screen_view").
+func screen(screen_name: String, extra: Dictionary = {}) -> void:
+	var name := screen_name.strip_edges()
+	if name == "":
+		progress_failed.emit("screen requires a non-empty screen_name")
+		return
+	ui_action("screen_view", name, extra)
+
+## Records a UI action on an optional screen.
+func ui_action(action_name: String, screen_name: String = "", extra: Dictionary = {}) -> void:
+	var name := action_name.strip_edges()
+	if name == "":
+		progress_failed.emit("ui_action requires a non-empty action_name")
+		return
+	var props := extra.duplicate()
+	props["name"] = name
+	if screen_name.strip_edges() != "":
+		props["screen"] = screen_name.strip_edges()
+	track("ui_action", props)
+
+## Records the start of a multiplayer or arcade match.
+func match_start(mode: String = "", map_name: String = "", extra: Dictionary = {}) -> void:
+	var props := extra.duplicate()
+	if mode.strip_edges() != "":
+		props["mode"] = mode.strip_edges()
+	if map_name.strip_edges() != "":
+		props["map"] = map_name.strip_edges()
+	track("match_start", props)
+
+## Records the end of a match.
+func match_end(result: String = "", score: Variant = null, seconds: int = -1, extra: Dictionary = {}) -> void:
+	var props := extra.duplicate()
+	if result.strip_edges() != "":
+		props["result"] = result.strip_edges()
+	if score != null:
+		props["score"] = score
+	if seconds >= 0:
+		props["seconds"] = seconds
+	track("match_end", props)
+
+## Records a tutorial step.
+func tutorial_step(step: Variant, step_name: String = "", completed: bool = false, extra: Dictionary = {}) -> void:
+	if step == null or str(step).strip_edges() == "":
+		progress_failed.emit("tutorial_step requires a non-empty step")
+		return
+	var props := extra.duplicate()
+	props["step"] = step
+	if step_name.strip_edges() != "":
+		props["name"] = step_name.strip_edges()
+	if completed:
+		props["completed"] = true
+	track("tutorial_step", props)
+
+## ---- Legacy event helpers (kept for backward compatibility) --------------------------------------
+
+## @deprecated Use track() or a typed helper (level_complete, currency_earned, purchase, etc.) instead.
+## By default queues to disk and delivers to /api/v1/public/events with no sign-in required.
+## Set use_signed_in_events = true to use the legacy signed-in /private/player/progress route.
 func record_event(event_name: String, fields: Dictionary = {}, build_id: String = "") -> void:
+	if not use_signed_in_events:
+		track(event_name, fields, {"build_id": build_id})
+		if is_inside_tree() and not is_using_engine_analytics():
+			flush_standard_events()
+		return
 	if OS.get_name() == "Web":
-		var body := {"event": event_name, "device_uid": device_uid()}
+		var body := {"event": event_name}
+		var dev := device_uid()
+		if dev != "":
+			body["device_uid"] = dev
 		if not fields.is_empty():
 			body["fields"] = fields
 		if build_id != "":
@@ -1107,53 +1804,104 @@ func record_event(event_name: String, fields: Dictionary = {}, build_id: String 
 		else:
 			progress_recorded.emit(_bridge_data(res))
 		return
-	var body := {"game_id": game_uid, "kind": "event", "event": event_name, "device_uid": device_uid()}
+	var body := {"game_id": game_uid, "kind": "event", "event": event_name}
+	var dev := device_uid()
+	if dev != "":
+		body["device_uid"] = dev
 	if not fields.is_empty():
 		body["fields"] = fields
 	if build_id != "":
 		body["build_id"] = build_id
 	_progress(body)
 
-## Keeps a custom event to send with others in one request. The queue is sent by flush_events, once it
-## holds 20 events, or every event_flush_seconds while a player is signed in.
+## @deprecated Use track() or a typed helper instead; analytics events are persisted to disk automatically.
+## Set use_signed_in_events = true to queue on the legacy signed-in /private/player/progress route.
 func queue_event(event_name: String, fields: Dictionary = {}, build_id: String = "") -> void:
-	var ev := {"event": event_name, "device_uid": device_uid()}
+	if not use_signed_in_events:
+		track(event_name, fields, {"build_id": build_id})
+		return
+	_queue_signed_in_event(event_name, fields, build_id)
+
+func _queue_signed_in_event(event_name: String, fields: Dictionary = {}, explicit_build: String = "") -> void:
+	var ev := {"event": event_name}
+	var dev := device_uid()
+	if dev != "":
+		ev["device_uid"] = dev
 	if not fields.is_empty():
 		ev["fields"] = fields
-	if build_id != "":
-		ev["build_id"] = build_id
+	if explicit_build != "":
+		ev["build_id"] = explicit_build
 	_event_queue.append(ev)
 	if _event_queue.size() > MAX_QUEUED_EVENTS:
 		_event_queue = _event_queue.slice(_event_queue.size() - MAX_QUEUED_EVENTS)
 	if _event_queue.size() >= 20:
 		flush_events()
 
-## Sends the queued custom events as one batch. A batch the service refuses is dropped; one that could
-## not be sent stays queued for the next flush, unless the sign-in changed meanwhile: the batch belongs
-## to the player who queued it and is never sent with a later login.
+func _slice_signed_in_batch() -> Array:
+	var limit_count := _signed_in_retry_count if _signed_in_retry_request_id != "" and _signed_in_retry_count > 0 else 100
+	var batch: Array = []
+	var used_bytes := 256
+	for i in mini(_event_queue.size(), limit_count):
+		var ev = _event_queue[i]
+		var sz := JSON.stringify(ev).to_utf8_buffer().size() + 1
+		if not batch.is_empty() and used_bytes + sz > SIGNED_IN_BATCH_LIMIT:
+			break
+		used_bytes += sz
+		batch.append(ev)
+	return batch
+
+## Flushes queued analytics events (both the persistent public disk queue and any signed-in progress queue).
+## Delegates to Blazium Engine's Analytics singleton when active.
 func flush_events() -> void:
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("flush"):
+			eng.call("flush")
+		return
+	if not _launch.pending.is_empty() or _launch.path == "":
+		flush_standard_events()
+	_flush_signed_in_events()
+
+func _flush_signed_in_events() -> void:
 	if OS.get_name() == "Web":
 		if _event_queue.is_empty() or _event_flushing:
 			return
-		var web_batch: Array = _event_queue.slice(0, 100)
+		var web_batch: Array = _slice_signed_in_batch()
+		if web_batch.is_empty():
+			return
+		var web_owner := [_login_gen, session_epoch]
+		var web_request := _signed_in_retry_request_id if _signed_in_retry_request_id != "" else LaunchQueue.new_id()
+		_signed_in_retry_request_id = ""
+		_signed_in_retry_count = 0
 		_event_queue = _event_queue.slice(web_batch.size())
 		_event_flushing = true
-		var web_request := "%s-%d-%d" % [device_uid(), Time.get_unix_time_from_system(), randi()]
 		var web_res: Dictionary = await _bridge_call("player.events", {"events": web_batch, "request_id": web_request})
 		_event_flushing = false
+		if web_owner != [_login_gen, session_epoch]:
+			return
 		if not bool(web_res.get("ok", false)):
+			var err = web_res.get("error", {})
+			var retryable := typeof(err) == TYPE_DICTIONARY and (bool(err.get("retryable", false)) or str(err.get("code", "")) in ["NETWORK", "TIMEOUT", "RATE_LIMITED", "SERVER_ERROR"])
+			if retryable:
+				_event_queue = web_batch + _event_queue
+				_signed_in_retry_request_id = web_request
+				_signed_in_retry_count = web_batch.size()
 			progress_failed.emit(_bridge_error(web_res, "Progress was refused"))
 		else:
 			events_flushed.emit(web_batch.size())
 		return
 	if _event_queue.is_empty() or _event_flushing or jwt == "" or not _valid_uid(game_uid):
 		return
-	var batch: Array = _event_queue.slice(0, 100)
+	var batch: Array = _slice_signed_in_batch()
+	if batch.is_empty():
+		return
 	_event_queue = _event_queue.slice(batch.size())
 	# Taken before add_child, which can run game code (child_entered_tree) that signs someone else in.
 	var token := jwt
 	var owner := [_login_gen, session_epoch]
-	var request_id := "%s-%d-%d" % [device_uid(), Time.get_unix_time_from_system(), randi()]
+	var request_id := _signed_in_retry_request_id if _signed_in_retry_request_id != "" else LaunchQueue.new_id()
+	_signed_in_retry_request_id = ""
+	_signed_in_retry_count = 0
 	_event_flushing = true
 	var http := HTTPRequest.new()
 	add_child(http)
@@ -1167,6 +1915,8 @@ func flush_events() -> void:
 		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
 			if owner == [_login_gen, session_epoch]:
 				_event_queue = batch + _event_queue
+				_signed_in_retry_request_id = request_id
+				_signed_in_retry_count = batch.size()
 			progress_failed.emit(_error_text(parsed, "Events could not be sent"))
 		elif code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Events were refused"))
@@ -1179,6 +1929,8 @@ func flush_events() -> void:
 		_event_flushing = false
 		if owner == [_login_gen, session_epoch]:
 			_event_queue = batch + _event_queue
+			_signed_in_retry_request_id = request_id
+			_signed_in_retry_count = batch.size()
 		http.queue_free()
 
 func _tick_events(delta: float) -> void:
@@ -1188,30 +1940,49 @@ func _tick_events(delta: float) -> void:
 	_event_flush_accum += delta
 	if _event_flush_accum >= event_flush_seconds:
 		_event_flush_accum = 0.0
-		flush_events()
+		_flush_signed_in_events()
 
-## A random id for this install, kept in user://, so analytics count devices without knowing who plays.
+## A random id for this install, kept in user://blazium_device.cfg, so analytics can count devices
+## without knowing who plays. Never created on disk before explicit usage consent via set_consent().
 func device_uid() -> String:
 	if _device_uid != "":
 		return _device_uid
+	if not _analytics.can_create_install_id():
+		return ""
 	var cfg := ConfigFile.new()
 	if cfg.load(DEVICE_FILE) == OK:
 		_device_uid = str(cfg.get_value("device", "uid", ""))
 	if _device_uid.length() != 32:
 		var crypto := Crypto.new()
-		_device_uid = crypto.generate_random_bytes(16).hex_encode()
+		_device_uid = crypto.generate_random_bytes(16).hex_encode().to_lower()
 		cfg.set_value("device", "uid", _device_uid)
 		cfg.save(DEVICE_FILE)
 	return _device_uid
 
-## Queues one launch event. The device argument is retained for old callers.
-func record_standard_events(build_id: String, _device: String = "", event_name: String = "session_start") -> void:
+## @deprecated Use start_session() / end_session() or record_standard_batch() instead.
+## Queues ONE named launch milestone (default "session_start"). The second argument is ignored and kept
+## only for older callers.
+func record_standard_events(build_id: String = "", _device: String = "", event_name: String = "session_start") -> void:
 	record_standard_batch(build_id, [event_name])
 
-## Record launch milestones only after the player has chosen to participate.
-## String entries use elapsed process time. Dictionaries can override ms or seconds.
+## Queues 1 to 100 standard launch milestones (session_start, boot_ok, first_input, session_end, quit)
+## to the persistent disk queue. String entries use elapsed process time; Dictionaries can override ms or seconds.
 func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
-	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(build_id) or event_names.is_empty() or event_names.size() > 100:
+	if not has_consent("usage"):
+		return
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("track"):
+			for entry in event_names:
+				var info: Dictionary = entry if typeof(entry) == TYPE_DICTIONARY else {"event": str(entry)}
+				var kind := str(info.get("event", ""))
+				if kind in LaunchQueue.LAUNCH_EVENTS:
+					var props := info.duplicate()
+					props.erase("event")
+					eng.call("track", kind, props)
+		return
+	var resolved_build := resolve_build_id(build_id)
+	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build) or event_names.is_empty() or event_names.size() > 100:
 		progress_failed.emit("Send 1 to 100 launch events with the build ID")
 		return
 	var events: Array = []
@@ -1221,7 +1992,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		if kind not in ["session_start", "boot_ok", "first_input", "session_end", "quit"]:
 			progress_failed.emit("Choose a launch event. Use the crash reporter for crashes.")
 			return
-		var record := {"event": kind, "build_id": build_id, "anonymous": anonymous or jwt == ""}
+		var record := {"event": kind, "build_id": resolved_build, "anonymous": anonymous or jwt == ""}
 		if kind == "session_end":
 			record["seconds"] = clampi(int(info.get("seconds", Time.get_ticks_msec() / 1000)), 0, 86400)
 		elif kind in ["boot_ok", "first_input"]:
@@ -1230,27 +2001,15 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 	if not _open_launch_queue() or not _launch.append(events, OS.get_name() == "Web"):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
-	if _launch.ready():
+	if _launch.ready() or analytics_test_mode:
 		flush_standard_events()
 
 func _open_launch_queue() -> bool:
 	if not _valid_uid(game_uid):
 		return false
-	# A signed-in player's pending rows must never be sent under another login.
-	# Use a non-secret subject, never the token, for a local file partition.
-	var subject := user_id
-	if subject == "" and jwt != "":
-		var parts := jwt.split(".")
-		if parts.size() == 3:
-			var payload := parts[1].replace("-", "+").replace("_", "/")
-			while payload.length() % 4 != 0:
-				payload += "="
-			var claims = JSON.parse_string(Marshalls.base64_to_raw(payload).get_string_from_utf8())
-			if typeof(claims) == TYPE_DICTIONARY:
-				subject = str(claims.get("sub", claims.get("user_uid", "")))
-		if subject == "":
-			subject = _launch.session
-	var partition := game_uid + "|" + subject
+	# Public /public/events rows carry no credentials or user IDs on disk, so partitioning by game_uid
+	# allows offline and anonymous events to survive both restarts and account switches.
+	var partition := game_uid
 	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
 		_cancel_launch_request()
 	return _launch.open_queue(partition)
@@ -1263,31 +2022,100 @@ func _current_launch_request(owner: Array) -> bool:
 	return false
 
 func _tick_launch_events() -> void:
-	if game_uid == "" or (_launch.path == "" and not _open_launch_queue()):
+	if game_uid == "" or not has_consent("usage") or is_using_engine_analytics():
+		return
+	if _launch.path == "" and not _open_launch_queue():
 		return
 	if _launch.ready():
 		flush_standard_events()
 
-func _finish_launch_batch(batch: Array, reply: Dictionary) -> void:
-	if not _launch.acknowledge(batch, reply):
-		_launch.retry()
-		progress_failed.emit("Launch events are queued and will be retried")
-		return
-	progress_recorded.emit({"standard": true, "count": int(reply["count"]), "event": batch[0]["event"], "rejected": reply["rejected"]})
+static func _parse_retry_after(headers: PackedStringArray) -> float:
+	for h in headers:
+		var colon := h.find(":")
+		if colon > 0 and h.substr(0, colon).strip_edges().to_lower() == "retry-after":
+			var val := h.substr(colon + 1).strip_edges()
+			if val.is_valid_float():
+				return maxf(0.0, val.to_float())
+	return 0.0
 
-## Begin a non-blocking send now. New events stay queued during the request.
-func flush_standard_events() -> void:
+func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 0.0) -> void:
+	if not _launch.acknowledge(batch, reply):
+		_launch.retry(retry_after)
+		progress_failed.emit("Analytics events are queued and will be retried")
+		return
+	var rejected: Array = reply["rejected"]
+	if not rejected.is_empty() and (analytics_test_mode or OS.is_debug_build()):
+		for bad in rejected:
+			var idx := int(bad.get("index", -1))
+			var ev_name := str(batch[idx].get("event", "")) if idx >= 0 and idx < batch.size() else ""
+			push_warning("BlaziumGames analytics: event '%s' rejected (code %d): %s" % [ev_name, int(bad.get("code", 0)), str(bad.get("message", ""))])
+	var accepted := int(reply["count"])
+	progress_recorded.emit({
+		"standard": LaunchQueue.is_launch_only(batch),
+		"count": accepted,
+		"inserted": int(reply.get("inserted", accepted)),
+		"event": batch[0]["event"],
+		"rejected": rejected,
+	})
+	events_flushed.emit(accepted)
+
+func _has_web_bridge() -> bool:
+	if OS.get_name() != "Web" or not is_inside_tree():
+		return false
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	return bridge != null and bridge.has_method("is_web_bridged") and bool(bridge.is_web_bridged())
+
+func _flush_web_keepalive() -> bool:
+	if OS.get_name() != "Web" or not has_consent("usage") or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
+		return false
+	var bridge = Engine.get_singleton("JavaScriptBridge") if Engine.has_singleton("JavaScriptBridge") else null
+	if bridge == null:
+		return false
+	var hints := _analytics.envelope_hints(analytics_test_mode)
+	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT)
+	if snapshot.is_empty():
+		return false
+	# Keep the batch persisted on disk until acknowledged; if the tab closes mid-flight,
+	# the next visit retries with the exact same event_id and the service deduplicates.
+	_launch.busy = false
+	var batch: Array = snapshot["events"]
+	var build := str(batch[0]["build_id"])
+	var url := _api() + "/public/events"
+	var body_json := JSON.stringify(snapshot)
+	var js := "(function(){try{var u=%s,b=%s,h={'Content-Type':'application/json','X-App-Id':%s,'X-Build-Id':%s};" % [
+		JSON.stringify(url), JSON.stringify(body_json), JSON.stringify(game_uid), JSON.stringify(build)
+	]
+	js += "if(typeof fetch==='function'){fetch(u,{method:'POST',headers:h,body:b,keepalive:true,mode:'cors',credentials:'omit'}).catch(function(){});return 1;}"
+	if LaunchQueue.is_launch_only(batch) and _has_web_bridge():
+		var bridge_body := JSON.stringify(LaunchQueue.bridge_request(batch))
+		js += "if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){return navigator.sendBeacon('/blazium/progress/write',new Blob([%s],{type:'application/json'}))?1:0;}" % JSON.stringify(bridge_body)
+	js += "}catch(e){}return 0;})();"
+	return bool(bridge.eval(js, true))
+
+## Begins a non-blocking send of the persistent analytics queue. New events stay queued during the request.
+func flush_standard_events(keepalive: bool = false) -> void:
+	if is_using_engine_analytics():
+		var eng := _engine_analytics_singleton()
+		if eng != null and eng.has_method("flush"):
+			eng.call("flush")
+		return
+	if not has_consent("usage"):
+		return
+	if keepalive and OS.get_name() == "Web":
+		_flush_web_keepalive()
+		return
 	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return
 	var web := OS.get_name() == "Web"
-	var snapshot: Dictionary = _launch.snapshot(device_uid() if not web and jwt != "" else "", web)
+	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
+	var hints := _analytics.envelope_hints(analytics_test_mode)
+	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
 	var owner := [_login_gen, session_epoch, game_uid, _launch]
-	if web:
-		# Stay on the signed play origin. The launch marker keeps these
-		# anonymous rows separate from custom progress mutations.
+	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge():
+		# Stay on the signed play origin for Web launch milestones when hosted in the play frame.
 		var result := await _bridge_call("player.events", LaunchQueue.bridge_request(batch))
 		if not _current_launch_request(owner):
 			return
@@ -1300,25 +2128,32 @@ func flush_standard_events() -> void:
 	http.max_redirects = 0
 	http.body_size_limit = 65536
 	add_child(http)
-	http.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
+	http.request_completed.connect(func(result: int, code: int, reply_headers: PackedStringArray, raw: PackedByteArray) -> void:
 		http.queue_free()
 		if _launch_http == http:
 			_launch_http = null
 		if not _current_launch_request(owner):
 			return
 		var reply := {}
+		var retry_after := 0.0
 		if result == HTTPRequest.RESULT_SUCCESS and code == 202:
 			var parser := JSON.new()
 			if parser.parse(raw.get_string_from_utf8()) == OK and typeof(parser.data) == TYPE_DICTIONARY:
 				reply = parser.data
-		_finish_launch_batch(batch, reply)
+		elif result == HTTPRequest.RESULT_SUCCESS and (code == 429 or code == 503):
+			retry_after = _parse_retry_after(reply_headers)
+		_finish_launch_batch(batch, reply, retry_after)
 	)
 	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
 	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:
 		http.queue_free()
 		_finish_launch_batch(batch, {})
 
-## Stop queued delivery and remove this player's local launch events.
+## Stops queued delivery and removes this project's local analytics queue file.
+func clear_analytics_queue() -> bool:
+	return clear_standard_events()
+
+## Stops queued delivery and removes this project's local launch and analytics event queue.
 func clear_standard_events() -> bool:
 	if not _open_launch_queue():
 		return false
@@ -1331,7 +2166,9 @@ func _cancel_launch_request() -> void:
 		_launch_http.cancel_request()
 		_launch_http.queue_free()
 	_launch_http = null
+	var prev_session := _launch.session
 	_launch = LaunchQueue.new()
+	_launch.session = prev_session
 
 ## Applies a scripted-lobby presence notification. Ignored unless presence_writers includes scripted_lobby.
 ## The lobby host signs the notice. A caller cannot claim the scripted_lobby writer without that signature.
