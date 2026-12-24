@@ -267,3 +267,37 @@ func get_public_config() -> void:
 		return
 	var url := _base() + "/v1/" + _game_uid.uri_encode() + "/_config?channel=" + _channel().uri_encode()
 	_send({"logic": "_config", "url": url, "headers": PackedStringArray(["Accept: application/json"]), "verb": HTTPClient.METHOD_GET, "body": "", "anonymous": true, "scoped": false, "refreshed": false, "epoch": GamesScript.session_epoch}, 0)
+
+func _games_node() -> Node:
+	var tree := get_tree()
+	return tree.get_first_node_in_group("blazium_games") if tree != null else null
+
+## Refreshes the unified remote config on the BlaziumGames node (typed, cached on disk, works offline/without sign-in).
+func refresh_config(explicit_build_id: String = "") -> void:
+	var games := _games_node()
+	if games != null and games.has_method("refresh_config"):
+		games.call("refresh_config", explicit_build_id)
+
+func get_config_string(key: String, default_value: String = "") -> String:
+	var games := _games_node()
+	return str(games.call("get_config_string", key, default_value)) if games != null and games.has_method("get_config_string") else default_value
+
+func get_config_number(key: String, default_value: float = 0.0) -> float:
+	var games := _games_node()
+	return float(games.call("get_config_number", key, default_value)) if games != null and games.has_method("get_config_number") else default_value
+
+func get_config_int(key: String, default_value: int = 0) -> int:
+	var games := _games_node()
+	return int(games.call("get_config_int", key, default_value)) if games != null and games.has_method("get_config_int") else default_value
+
+func get_config_bool(key: String, default_value: bool = false) -> bool:
+	var games := _games_node()
+	return bool(games.call("get_config_bool", key, default_value)) if games != null and games.has_method("get_config_bool") else default_value
+
+func get_config_json(key: String, default_value: Variant = {}) -> Variant:
+	var games := _games_node()
+	return games.call("get_config_json", key, default_value) if games != null and games.has_method("get_config_json") else default_value
+
+func get_config_version() -> String:
+	var games := _games_node()
+	return str(games.call("get_config_version")) if games != null and games.has_method("get_config_version") else ""

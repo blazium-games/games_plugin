@@ -34,6 +34,8 @@ signal events_flushed(count: int)
 signal consent_changed(consent: Dictionary)
 ## Local analytics data was cleared (and any remote deletion request finished).
 signal analytics_data_deleted(result: Dictionary)
+## Remote config values were fetched and changed from the previous cached snapshot.
+signal config_updated(values: Dictionary, version: String)
 ## The guest session this game held was merged into the account that just signed in. status is
 ## done, pending, skipped or none; guest_id is the guest that was merged.
 signal guest_merged(status: String, guest_id: String)
@@ -134,13 +136,22 @@ var analytics_test_mode := false
 var prefer_engine_analytics := true
 ## Pause duration (seconds) after which resuming starts a new analytics session (30 minutes by default).
 var session_timeout_seconds := 1800
+## When true, fetches remote config non-blockingly on _ready() and refreshes periodically.
+var auto_refresh_config := true
+## Seconds between periodic remote config checks (minimum 30s; 0 disables periodic polling).
+var config_refresh_seconds := 300.0
 
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
 const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
+const RemoteConfigHelper = preload("res://addons/blazium_games/blazium_remote_config.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
 var _analytics := AnalyticsHelper.new()
+var _remote_config := RemoteConfigHelper.new()
+var _config_http: HTTPRequest
+var _config_fetching := false
+var _config_refresh_accum := 0.0
 var _global_fields := {}
 var _config_version := ""
 var _test_version := ""
@@ -183,12 +194,17 @@ func _ready() -> void:
 			require_analytics_consent = bool(ProjectSettings.get_setting("application/analytics/require_user_consent", false))
 	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
+	if ProjectSettings.has_setting("blazium/config/auto_refresh"):
+		auto_refresh_config = bool(ProjectSettings.get_setting("blazium/config/auto_refresh", true))
 	_forget_legacy_session_file()
 	_install_web_lifecycle_hooks()
 	if not report_errors:
 		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
 	if report_errors:
 		start_error_reports()
+	_ensure_remote_config_loaded()
+	if auto_refresh_config and _valid_uid(game_uid):
+		call_deferred("refresh_config")
 	if auto_manage_sessions and _analytics.has_consent("usage", require_analytics_consent) and not is_using_engine_analytics():
 		start_session()
 		call_deferred("_record_auto_boot_ok")
@@ -306,6 +322,7 @@ func _process(delta: float) -> void:
 	_tick_events(delta)
 	_tick_launch_events()
 	_tick_analytics_session(delta)
+	_tick_remote_config(delta)
 	if _socket == null:
 		return
 	_socket.poll()
@@ -1328,6 +1345,149 @@ func set_player_group(group: String, experiment: String = "", variant: String = 
 func set_config_version(version: String) -> void:
 	_config_version = AnalyticsHelper.clean_text(version).strip_edges()
 
+## ---- Remote config (works without sign-in and without analytics consent) -------------------------
+
+func _ensure_remote_config_loaded() -> void:
+	if not _valid_uid(game_uid):
+		return
+	if _remote_config.open_cache(game_uid):
+		var cached_ver := _remote_config.get_version()
+		if cached_ver != "" and _config_version == "":
+			_config_version = cached_ver
+
+func _tick_remote_config(delta: float) -> void:
+	if not auto_refresh_config or config_refresh_seconds <= 0.0 or not _valid_uid(game_uid):
+		return
+	_config_refresh_accum += delta
+	var interval := maxf(30.0, config_refresh_seconds)
+	if _config_refresh_accum < interval:
+		return
+	_config_refresh_accum = 0.0
+	refresh_config()
+
+func _config_rollout_key() -> String:
+	# Remote config never requires analytics consent and never sends an install ID
+	# when analytics is declined or anonymous. Only when explicit usage consent is on
+	# and anonymous_analytics is false do we send a salted one-way hash for percentage rollouts.
+	if anonymous_analytics or not has_consent("usage") or not _analytics.can_create_install_id():
+		return ""
+	var dev := device_uid()
+	if dev == "":
+		return ""
+	return ("rc:v1:" + game_uid + ":" + dev).sha256_text()
+
+## Non-blocking fetch of the game's live remote configuration from GET /api/v1/public/config.
+## Uses ETag / If-None-Match so unchanged configs return 304 quickly, persists the latest copy
+## on disk for offline restarts, updates config_version for analytics events, and emits
+## config_updated when values change. Never blocks game startup and works even if analytics
+## consent was declined (without sending an install id).
+func refresh_config(explicit_build_id: String = "") -> void:
+	if _config_fetching or not _valid_uid(game_uid) or not is_inside_tree():
+		return
+	_ensure_remote_config_loaded()
+	var resolved_build := resolve_build_id(explicit_build_id)
+	if not LaunchQueue.valid_build_id(resolved_build):
+		resolved_build = "dev"
+	var manifest := _analytics.read_build_manifest()
+	var channel := AnalyticsHelper.normalized_channel(str(manifest.get("channel", "")))
+	var platform := str(manifest.get("os", AnalyticsHelper.normalized_os()))
+	var lang := OS.get_locale()
+	var stats := _analytics.get_device_stats()
+	var has_new_player := has_consent("usage")
+	var is_new_player := int(stats.get("sessions", 0)) <= 1
+	var rollout_key := _config_rollout_key()
+	var url := RemoteConfigHelper.build_request_url(
+		_api(),
+		game_uid,
+		resolved_build,
+		platform,
+		channel,
+		lang,
+		has_new_player,
+		is_new_player,
+		rollout_key
+	)
+	var headers := PackedStringArray([
+		"Accept: application/json",
+		"X-App-Id: " + game_uid,
+		"X-Build-Id: " + resolved_build,
+	])
+	var etag := _remote_config.get_etag()
+	if etag != "":
+		headers.append("If-None-Match: " + etag)
+	_config_fetching = true
+	var target_game := game_uid
+	var http := HTTPRequest.new()
+	_config_http = http
+	http.timeout = 10.0
+	http.max_redirects = 0
+	http.body_size_limit = RemoteConfigHelper.MAX_CACHE_BYTES
+	add_child(http)
+	http.request_completed.connect(func(result: int, code: int, reply_headers: PackedStringArray, raw: PackedByteArray) -> void:
+		http.queue_free()
+		if _config_http == http:
+			_config_http = null
+		_config_fetching = false
+		if target_game != game_uid or result != HTTPRequest.RESULT_SUCCESS:
+			return
+		if code == 304:
+			return
+		if code < 200 or code >= 300:
+			return
+		var parsed = JSON.parse_string(raw.get_string_from_utf8())
+		if typeof(parsed) != TYPE_DICTIONARY:
+			return
+		var reply_etag := RemoteConfigHelper.extract_header(reply_headers, "etag")
+		var changed := _remote_config.apply_response(parsed, reply_etag)
+		var ver := _remote_config.get_version()
+		if ver != "":
+			_config_version = ver
+		if changed:
+			config_updated.emit(_remote_config.get_all(), _remote_config.get_version())
+	)
+	if http.request(url, headers, HTTPClient.METHOD_GET) != OK:
+		http.queue_free()
+		if _config_http == http:
+			_config_http = null
+		_config_fetching = false
+
+func get_config_string(key: String, default_value: String = "") -> String:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_string(key, default_value)
+
+func get_config_number(key: String, default_value: float = 0.0) -> float:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_number(key, default_value)
+
+func get_config_int(key: String, default_value: int = 0) -> int:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_int(key, default_value)
+
+func get_config_bool(key: String, default_value: bool = false) -> bool:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_bool(key, default_value)
+
+func get_config_json(key: String, default_value: Variant = {}) -> Variant:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_json(key, default_value)
+
+func get_config_version() -> String:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_version()
+
+func get_all_config() -> Dictionary:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_all()
+
+func has_config_key(key: String) -> bool:
+	_ensure_remote_config_loaded()
+	return _remote_config.has_key(key)
+
+func clear_config_cache() -> bool:
+	_ensure_remote_config_loaded()
+	_config_version = ""
+	return _remote_config.clear_cache()
+
 func get_session_id() -> String:
 	if is_using_engine_analytics():
 		var eng := _engine_analytics_singleton()
@@ -2198,6 +2358,8 @@ func _flush_web_keepalive() -> bool:
 	if bridge == null:
 		return false
 	var hints := _analytics.envelope_hints(analytics_test_mode)
+	if _config_version != "":
+		hints["config_version"] = _config_version
 	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT)
 	if snapshot.is_empty():
 		return false
@@ -2236,6 +2398,8 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		return
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
 	var hints := _analytics.envelope_hints(analytics_test_mode)
+	if _config_version != "":
+		hints["config_version"] = _config_version
 	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
 	if snapshot.is_empty():
 		return
