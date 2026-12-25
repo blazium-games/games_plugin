@@ -100,6 +100,55 @@ func _init() -> void:
 	_check(url.contains("language=en-us"), "language normalized")
 	_check(not url.contains("install_id") and not url.contains("rollout_key"), "no install_id or rollout_key when declined")
 
+	# 5. A/B experiment metadata is ignored unless allow_experiments=true (analytics consent granted).
+	var ab_reply := {
+		"ok": true,
+		"data": {
+			"version": "v5",
+			"channel": "stable",
+			"values": {"xp_mult": 2.5},
+			"experiment_id": "exp_xp_01",
+			"experiment_variant": "turbo",
+			"experiments": [
+				{"experiment_id": "exp_xp_01", "experiment_variant": "turbo", "is_control": false},
+			],
+		},
+	}
+	fresh.apply_response(ab_reply, "\"rc-ab-0\"", false)
+	_check(fresh.get_experiment_id() == "", "experiments ignored when allow_experiments is false")
+	_check(fresh.get_experiment_variant("exp_xp_01") == "", "variant empty without consent")
+	fresh.apply_response(ab_reply, "\"rc-ab-1\"", true)
+	_check(fresh.get_experiment_id() == "exp_xp_01", "experiment_id recorded when consented")
+	_check(fresh.get_experiment_variant("exp_xp_01") == "turbo", "experiment_variant recorded when consented")
+
+	# A restart knows the test again, because the server may answer 304. The values go when the player says no.
+	var returning := RemoteConfigHelper.new()
+	_check(returning.open_cache(uid), "open_cache after a restart")
+	_check(returning.get_experiment_variant("exp_xp_01") == "turbo", "test known after a restart")
+	var player := BlaziumGamesScript.new()
+	player.game_uid = uid
+	player.auto_refresh_config = false
+	player.require_analytics_consent = true
+	player.anonymous_analytics = false
+	player.set_consent(true)
+	_check(player.get_config_number("xp_mult", 1.0) == 2.5, "values of the test with consent")
+	_check(player.get_experiment_variant("exp_xp_01") == "turbo", "version of the test with consent")
+	_check(player._test_version == "exp_xp_01:turbo", "test version with consent")
+	player.set_consent(false)
+	_check(player._test_version == "", "no test version after the player said no")
+	_check(player.get_active_experiments().is_empty(), "no test after the player said no")
+	_check(player.get_config_number("xp_mult", 1.0) == 1.0, "no values of the test after the player said no")
+	returning = RemoteConfigHelper.new()
+	returning.open_cache(uid)
+	_check(returning.get_experiments().is_empty() and not returning.has_key("xp_mult"), "nothing of the test stays on disk")
+	player.set_player_group("", "own", "b")
+	player.set_consent(false)
+	_check(player._test_version == "own:b", "a version that the game set itself stays")
+	player.free()
+
+	fresh.clear_experiments()
+	_check(fresh.get_experiment_id() == "", "clear_experiments wipes experiment metadata")
+
 	# Cleanup test cache file.
 	restarted.clear_cache()
 	node.free()

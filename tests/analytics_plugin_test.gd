@@ -205,6 +205,10 @@ func _reply_http(conn, status_code: int, body_json: String, extra_headers: Packe
 	peer.disconnect_from_host()
 	conn["replied"] = true
 
+# The remote config is read without an identifier, so it needs no consent.
+func _sent_without_config() -> Array:
+	return _conns.filter(func(c): return not c["buf"].get_string_from_utf8().begins_with("GET /api/v1/public/config?"))
+
 func _clear_conns() -> void:
 	for c in _conns:
 		var peer: StreamPeerTCP = c["peer"]
@@ -276,7 +280,7 @@ func _test_consent_zero_files_before_choice() -> void:
 	_check(not FileAccess.file_exists(AnalyticsHelper.CONSENT_FILE), "no blazium_consent.cfg before choice")
 	_check(not FileAccess.file_exists(AnalyticsHelper.STATE_FILE), "no blazium_analytics_state.cfg before consent")
 	_check(not FileAccess.file_exists(_queue_path()), "no queue file before consent")
-	_check(_conns.is_empty(), "zero HTTP traffic before consent")
+	_check(_sent_without_config().is_empty(), "zero HTTP traffic before consent, besides the game settings")
 	# Even when require_analytics_consent is false, device_uid file must never be created without explicit consent.
 	g.require_analytics_consent = false
 	_check(g.device_uid() == "", "device_uid still empty without explicit usage consent")
@@ -357,6 +361,7 @@ func _test_free_game_no_signin_level_complete() -> void:
 		_check(str(hdrs.get("x-build-id", "")) == TEST_BUILD, "X-Build-Id header matches build")
 		var payload = JSON.parse_string(str(req["body"]))
 		_check(typeof(payload) == TYPE_DICTIONARY and bool(payload.get("partial", false)), "envelope sets partial=true")
+		_check(absf(float(payload.get("sent_at", 0)) - Time.get_unix_time_from_system()) < 60.0, "envelope says when it is sent")
 		_check(payload.has("editor") and payload.has("debug_build") and payload.has("editor_test"), "developer run markers attached")
 		var evs: Array = payload.get("events", [])
 		_check(evs.size() == 2 and evs[0]["event"] == "level_start" and evs[1]["event"] == "level_complete", "both level events present")
@@ -520,7 +525,7 @@ func _test_engine_analytics_delegation() -> void:
 	_check(mock.flushes == 1, "flush_events delegated to engine singleton")
 	_check(mock.resets == 1, "reset_install_id delegated to engine singleton")
 	_check(g._launch.pending.is_empty() and not FileAccess.file_exists(_queue_path()), "plugin wrote zero duplicate disk queue rows")
-	_check(_conns.is_empty(), "plugin sent zero duplicate HTTP requests")
+	_check(_sent_without_config().is_empty(), "plugin sent zero duplicate HTTP requests")
 	await _dispose(g)
 
 func _test_auto_build_id_manifest_and_settings() -> void:

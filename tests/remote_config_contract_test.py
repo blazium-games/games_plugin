@@ -60,9 +60,17 @@ assert 'not has_consent("usage")' in rollout_body
 assert "can_create_install_id()" in rollout_body
 assert "sha256_text()" in rollout_body
 
-# ---- Config version attached to analytics events and launch envelopes ----
+# ---- Config version & A/B experiments attached ONLY when analytics consent is granted ----
 assert 'hints["config_version"] = _config_version' in games
 assert "_config_version = ver" in refresh_body
+assert 'hints["experiment_id"] = _experiment_id' in games
+assert 'hints["experiment_variant"] = _experiment_variant' in games
+assert 'row["experiment_id"] = _experiment_id' in games
+assert 'row["experiment_variant"] = _experiment_variant' in games
+assert "func get_experiment_variant(" in games
+assert "func get_active_experiments(" in games
+assert "_clear_active_experiments()" in games
+assert "allow_experiments: bool = false" in rc
 
 # ---- JSON values work on all platforms (Dictionary / Array deep copy) ----
 get_json_body = rc.split("func get_json(", 1)[1].split("func apply_response(", 1)[0]
