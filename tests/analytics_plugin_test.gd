@@ -14,12 +14,48 @@ const TEST_BUILD := "1.3.0-test"
 class LocalGames extends GamesScript:
 	var api_base := "http://127.0.0.1:9"
 	var mock_engine_analytics: Object = null
+	var mock_web := false
+	var mock_web_metas := {}
+	var mock_web_host := ""
+	var mock_web_bridged := false
+	var mock_web_signed_in := false
+	var mock_bridge_calls: Array = []
+	var mock_bridge_reply := {"ok": false, "error": {"code": "AUTH_REQUIRED", "message": "Sign in to use online features", "retryable": false}}
 
 	func _api() -> String:
 		return api_base
 
 	func _engine_analytics_singleton() -> Object:
 		return mock_engine_analytics
+
+	func _is_web_platform() -> bool:
+		return mock_web or OS.get_name() == "Web"
+
+	func _web_meta(meta_name: String) -> String:
+		if mock_web:
+			return str(mock_web_metas.get(meta_name, "")).strip_edges()
+		return super._web_meta(meta_name)
+
+	func _web_hostname() -> String:
+		if mock_web:
+			return mock_web_host.strip_edges().to_lower()
+		return super._web_hostname()
+
+	func _has_web_bridge() -> bool:
+		if mock_web:
+			return mock_web_bridged
+		return super._has_web_bridge()
+
+	func _is_web_signed_in() -> bool:
+		if mock_web:
+			return mock_web_bridged and mock_web_signed_in
+		return super._is_web_signed_in()
+
+	func _bridge_call(method: String, params: Dictionary = {}) -> Dictionary:
+		if mock_web:
+			mock_bridge_calls.append({"method": method, "params": params.duplicate(true)})
+			return mock_bridge_reply.duplicate(true)
+		return await super._bridge_call(method, params)
 
 class MockEngineAnalytics extends RefCounted:
 	var enabled := true
@@ -203,6 +239,8 @@ func _main() -> void:
 	await _test_all_typed_helpers_and_utf8_sanitization()
 	await _test_signed_in_retry_reuses_request_id()
 	await _test_legacy_record_event_public_route()
+	await _test_signed_out_and_embedded_web_launches()
+	await _test_dead_network_never_stalls_frame()
 	await _test_example_scene_runs_all_calls()
 	_clean_user_files()
 	_server.stop()
@@ -564,7 +602,7 @@ func _test_all_typed_helpers_and_utf8_sanitization() -> void:
 	g.item_acquired("sword_1", "weapon", 1, "shop")
 	g.item_used("potion_1", "consumable", 2, "boss_fight")
 	g.purchase("usd", 499, "pack_1", "bundle", "store_front", "blazium", "tx-99")
-	g.ad_event("reward_received", "rewarded", "admob", "revive", {"seconds": 30})
+	g.ad_event("reward", "rewarded", "admob", "revive", {"revenue": 0.04, "currency": "usd", "seconds": 30})
 	var nul_bytes := "Save failed".to_utf8_buffer()
 	nul_bytes.append(0)
 	nul_bytes.append_array("retry".to_utf8_buffer())
@@ -580,6 +618,8 @@ func _test_all_typed_helpers_and_utf8_sanitization() -> void:
 	_check(int(level_complete_row["properties"]["attempt"]) == 2, "level_complete auto-tracked 2nd attempt after fail")
 	var purchase_row: Dictionary = g._launch.pending[8]
 	_check(purchase_row["properties"]["currency"] == "USD" and int(purchase_row["properties"]["amount"]) == 499, "purchase uppercases ISO currency and preserves cents")
+	var ad_row: Dictionary = g._launch.pending[9]
+	_check(ad_row["event"] == "ad_event" and ad_row["properties"]["action"] == "reward" and ad_row["properties"]["ad_type"] == "rewarded" and ad_row["properties"]["currency"] == "USD", "ad_event normalizes action, ad_type, and uppercase ISO currency")
 	var screen_row: Dictionary = g._launch.pending[11]
 	_check(screen_row["event"] == "ui_action" and screen_row["properties"]["name"] == "screen_view" and screen_row["properties"]["screen"] == "inventory", "screen maps cleanly to ui_action screen_view")
 	var huge_row: Dictionary = g._launch.pending[16]
@@ -631,6 +671,99 @@ func _test_legacy_record_event_public_route() -> void:
 		_check(body["events"][0]["event"] == "level_complete" and body["events"][0]["properties"]["level"] == "legacy_1", "legacy record_event preserves fields")
 		_reply_http(conn, 202, JSON.stringify({"ok": true, "count": 1, "inserted": 1, "rejected": []}))
 		await _wait_frames(8)
+	await _dispose(g)
+
+func _test_signed_out_and_embedded_web_launches() -> void:
+	print("-- signed-out, embedded, and shared Web launches send to /public/events without 403")
+	_clean_user_files()
+	_clear_conns()
+	var web_build := "33333333-3333-4333-8333-333333333333"
+	var web_session := "1234567890abcdef1234567890abcdef"
+	var g := LocalGames.new()
+	g.api_base = "http://127.0.0.1:%d/api/v1" % _port
+	g.game_uid = ""
+	g.analytics_build_id = ""
+	g.event_flush_seconds = 0.0
+	g.persist_session = false
+	g.mock_web = true
+	g.mock_web_host = GAME_UID + ".play.blazium.online"
+	g.mock_web_metas = {
+		"blazium-build-id": web_build,
+		"blazium-session-id": web_session,
+	}
+	g.mock_web_bridged = true
+	g.mock_web_signed_in = false
+	root.add_child(g)
+	_check(g.game_uid == GAME_UID, "Web play auto-resolves game_uid from play.blazium.online host")
+	_check(g.resolve_build_id() == web_build, "Web play auto-resolves build_id from blazium-build-id meta tag")
+	var sid := g.start_session()
+	_check(sid == web_session, "Web play reuses page blazium-session-id meta tag")
+	g.record_standard_batch("", [{"event": "boot_ok", "ms": 320}, {"event": "first_input", "ms": 950}], true)
+	g.end_session("quit")
+	g.flush_standard_events()
+	var conn = await _wait_req("/public/events")
+	_check(conn != null, "signed-out Web launch batch posted directly to /public/events")
+	_check(g.mock_bridge_calls.is_empty(), "signed-out Web launch skips /blazium/progress/write bridge (zero 403s)")
+	if conn != null:
+		_check(str(conn["req"]["headers"].get("x-app-id", "")) == GAME_UID, "signed-out Web launch sends X-App-Id")
+		_check(str(conn["req"]["headers"].get("x-build-id", "")) == web_build, "signed-out Web launch sends X-Build-Id")
+		var body = JSON.parse_string(str(conn["req"]["body"]))
+		_check(bool(body.get("partial", false)), "signed-out Web launch sets partial=true")
+		var names: Array = []
+		var end_has_seconds := false
+		for ev in body.get("events", []):
+			names.append(str(ev.get("event", "")))
+			if str(ev.get("event", "")) == "session_end" and ev.has("seconds"):
+				end_has_seconds = true
+		_check("session_start" in names and "boot_ok" in names and "first_input" in names and "session_end" in names and "quit" in names and end_has_seconds, "signed-out Web launch delivers full launch lifecycle with session_end seconds")
+		_reply_http(conn, 202, JSON.stringify({"ok": true, "count": names.size(), "inserted": names.size(), "rejected": []}))
+		await _wait_frames(8)
+	# Embedded / shared play where player.events still rejects with AUTH_REQUIRED (403) must fall back to /public/events.
+	g.mock_web_signed_in = true
+	g.mock_bridge_calls.clear()
+	g.mock_bridge_reply = {"ok": false, "error": {"code": "AUTH_REQUIRED", "message": "Sign in to use online features", "retryable": false}}
+	g.record_standard_batch(web_build, [{"event": "boot_ok", "ms": 210}], true)
+	g.flush_standard_events()
+	var fallback_conn = await _wait_req("/public/events")
+	_check(g.mock_bridge_calls.size() == 1 and str(g.mock_bridge_calls[0]["method"]) == "player.events", "signed-in Web launch tries play bridge first")
+	_check(fallback_conn != null, "AUTH_REQUIRED (403) on embedded/shared play falls back to /public/events")
+	if fallback_conn != null:
+		_reply_http(fallback_conn, 202, JSON.stringify({"ok": true, "count": 1, "inserted": 1, "rejected": []}))
+		await _wait_frames(8)
+	# Funnel step events route on the same /public/events queue.
+	g.tutorial_step(1, "intro_complete", true)
+	g.track("funnel_opened_shop", {"step": 2})
+	g.flush_events()
+	var funnel_conn = await _wait_req("/public/events")
+	_check(funnel_conn != null, "funnel events route on the same /public/events queue")
+	if funnel_conn != null:
+		var fbody = JSON.parse_string(str(funnel_conn["req"]["body"]))
+		var fnames: Array = []
+		for ev in fbody.get("events", []):
+			fnames.append(str(ev.get("event", "")))
+		_check("tutorial_step" in fnames and "funnel_opened_shop" in fnames, "funnel step names preserved on /public/events")
+		_reply_http(funnel_conn, 202, JSON.stringify({"ok": true, "count": fnames.size(), "inserted": fnames.size(), "rejected": []}))
+		await _wait_frames(8)
+	await _dispose(g)
+
+func _test_dead_network_never_stalls_frame() -> void:
+	print("-- dead network never stalls a frame")
+	_clean_user_files()
+	_clear_conns()
+	var g := _new_games(true)
+	g.set_consent(true)
+	g.start_session()
+	var t0 := Time.get_ticks_msec()
+	# Local server accepts TCP connection and intentionally never replies (stalled endpoint).
+	g.flush_standard_events()
+	var elapsed := Time.get_ticks_msec() - t0
+	_check(elapsed < 100, "flush_standard_events returns immediately without blocking frame (%d ms)" % elapsed)
+	# Confirm queue remains persisted safely while stalled and frames keep ticking smoothly.
+	var frame_t0 := Time.get_ticks_msec()
+	await _wait_frames(3)
+	var frame_ms := Time.get_ticks_msec() - frame_t0
+	_check(frame_ms < 500 and g._launch.pending.size() >= 1, "frames continue ticking smoothly while network is dead (%d ms)" % frame_ms)
+	g._cancel_launch_request()
 	await _dispose(g)
 
 func _test_example_scene_runs_all_calls() -> void:

@@ -38,6 +38,8 @@ signal events_flushed(count: int)
 signal consent_changed(consent: Dictionary)
 ## Local analytics data was cleared (and any remote deletion request finished).
 signal analytics_data_deleted(result: Dictionary)
+## Remote config values were fetched and changed from the previous cached snapshot.
+signal config_updated(values: Dictionary, version: String)
 ## The guest session this game held was merged into the account that just signed in. status is
 ## done, pending, skipped or none; guest_id is the guest that was merged.
 signal guest_merged(status: String, guest_id: String)
@@ -114,6 +116,7 @@ var event_flush_seconds := 30.0
 var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
+var _errors: Node
 var _signed_in_retry_request_id := ""
 var _signed_in_retry_count := 0
 var _device_uid := ""
@@ -126,6 +129,9 @@ var anonymous_analytics := true
 ## When true, record_event/queue_event/track send through the signed-in /private/player/progress route.
 ## Default false routes through the persistent disk queue to /api/v1/public/events without sign-in.
 var use_signed_in_events := false
+## When true, script errors and runs that ended without a clean exit are counted and sent. Off by default.
+## Script errors need Godot 4.5 or newer. They follow the "errors" consent, unclean exits "crashes".
+var report_errors := false
 ## When true, starts and ends an analytics session automatically on _ready(), pause/resume and quit.
 var auto_manage_sessions := false
 ## When true, marks batches with editor_test = true, flushes immediately and prints rejection hints.
@@ -134,12 +140,23 @@ var analytics_test_mode := false
 var prefer_engine_analytics := true
 ## Pause duration (seconds) after which resuming starts a new analytics session (30 minutes by default).
 var session_timeout_seconds := 1800
+## When true, fetches remote config non-blockingly on _ready() and refreshes periodically.
+var auto_refresh_config := true
+## Seconds between periodic remote config checks (minimum 30s; 0 disables periodic polling).
+var config_refresh_seconds := 300.0
 
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
+const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
+const RemoteConfigHelper = preload("res://addons/blazium_games/blazium_remote_config.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
+var _launch_token_retry := 0
 var _analytics := AnalyticsHelper.new()
+var _remote_config := RemoteConfigHelper.new()
+var _config_http: HTTPRequest
+var _config_fetching := false
+var _config_refresh_accum := 0.0
 var _global_fields := {}
 var _config_version := ""
 var _test_version := ""
@@ -171,6 +188,8 @@ func _ready() -> void:
 	add_to_group("blazium_games")
 	if game_uid == "":
 		game_uid = str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
+	if game_uid == "" and _is_web_platform():
+		game_uid = _resolve_web_game_uid()
 	if analytics_build_id == "":
 		analytics_build_id = str(ProjectSettings.get_setting("blazium/game/build_id", "")).strip_edges()
 	if not require_analytics_consent:
@@ -180,11 +199,20 @@ func _ready() -> void:
 			require_analytics_consent = bool(ProjectSettings.get_setting("application/analytics/require_user_consent", false))
 	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
+	if ProjectSettings.has_setting("blazium/config/auto_refresh"):
+		auto_refresh_config = bool(ProjectSettings.get_setting("blazium/config/auto_refresh", true))
 	_forget_legacy_session_file()
 	logged_in.connect(func(_jwt: String) -> void: send_saved_bug_reports())
 	steam_signed_in.connect(func(_id: String, _token: String) -> void: send_saved_bug_reports())
 	send_saved_bug_reports.call_deferred()
 	_install_web_lifecycle_hooks()
+	if not report_errors:
+		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
+	if report_errors:
+		start_error_reports()
+	_ensure_remote_config_loaded()
+	if auto_refresh_config and _valid_uid(game_uid):
+		call_deferred("refresh_config")
 	if auto_manage_sessions and _analytics.has_consent("usage", require_analytics_consent) and not is_using_engine_analytics():
 		start_session()
 		call_deferred("_record_auto_boot_ok")
@@ -302,6 +330,7 @@ func _process(delta: float) -> void:
 	_tick_events(delta)
 	_tick_launch_events()
 	_tick_analytics_session(delta)
+	_tick_remote_config(delta)
 	if _socket == null:
 		return
 	_socket.poll()
@@ -439,10 +468,12 @@ func refresh_session() -> bool:
 		return false
 	_refreshing = true
 	var gen := _login_gen
-	var http := HTTPRequest.new()
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return false
 	http.timeout = 15.0
-	add_child(http)
-	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + jwt], HTTPClient.METHOD_POST)
+	var err := http.request(_api() + "/public/token/refresh", ["Authorization: Bearer " + token], HTTPClient.METHOD_POST)
 	if err != OK:
 		http.queue_free()
 		_refreshing = false
@@ -455,7 +486,7 @@ func refresh_session() -> bool:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return false
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, token)
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY or str(body.get("token", "")) == "":
 		return false
@@ -539,6 +570,19 @@ func logout() -> void:
 		return
 	logged_out.emit()
 
+## Adds the HTTP node for a request made for the signed-in account. Copy the login before calling it:
+## add_child runs game code (child_entered_tree) that can sign someone else in. When that happens the
+## node is freed and null is returned, so the request is never sent. steam also covers the Steam session.
+func _add_request(steam: bool = false) -> HTTPRequest:
+	var login_gen := _login_gen
+	var steam_gen := _steam_gen
+	var http := HTTPRequest.new()
+	add_child(http)
+	if login_gen != _login_gen or (steam and steam_gen != _steam_gen):
+		http.queue_free()
+		return null
+	return http
+
 ## Starts a new login generation: replies to calls made under the previous login are ignored.
 func _new_login_session() -> void:
 	# A public request contains no bearer token. Let its response finish,
@@ -547,6 +591,7 @@ func _new_login_session() -> void:
 	_launch_http = null
 	_launch = LaunchQueue.new()
 	_launch.session = prev_session
+	_launch_token_retry = 0
 	_login_gen += 1
 	_refreshing = false
 	_refresh_clock = 0.0
@@ -706,10 +751,12 @@ func request_chat_token() -> Dictionary:
 	if jwt == "" or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking for chat access"}
 	var gen := _login_gen
-	var http := HTTPRequest.new()
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return {"ok": false, "error": "the sign-in changed while chat access was requested"}
 	http.timeout = 15.0
-	add_child(http)
-	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
+	if http.request(_api() + "/private/irc/token", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, "{}") != OK:
 		http.queue_free()
 		return {"ok": false, "error": "the chat request could not be sent"}
 	var result: Array = await http.request_completed
@@ -719,7 +766,7 @@ func request_chat_token() -> Dictionary:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return {"ok": false, "error": "the chat service could not be reached"}
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, token)
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(body, "chat access was refused")}
@@ -734,11 +781,13 @@ func merge_status() -> Dictionary:
 	if jwt == "" or not _valid_uid(game_uid) or not is_inside_tree():
 		return {"ok": false, "error": "sign in before asking about a guest merge"}
 	var gen := _login_gen
-	var http := HTTPRequest.new()
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return {"ok": false, "error": "the sign-in changed while the merge status was requested"}
 	http.timeout = 15.0
-	add_child(http)
 	var url := _api() + "/runtime/games/" + game_uid.uri_encode() + "/auth/merge-status"
-	if http.request(url, ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET) != OK:
+	if http.request(url, ["Authorization: Bearer " + token], HTTPClient.METHOD_GET) != OK:
 		http.queue_free()
 		return {"ok": false, "error": "the merge status request could not be sent"}
 	var result: Array = await http.request_completed
@@ -748,7 +797,7 @@ func merge_status() -> Dictionary:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return {"ok": false, "error": "the merge status could not be reached"}
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, token)
 	var body = _data(result[3])
 	if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(body, "the merge status was refused")}
@@ -764,19 +813,21 @@ func _tick_playtime(delta: float) -> void:
 	if seconds > 300:
 		seconds = 300
 	_play_accum = 0.0
-	var http := HTTPRequest.new()
-	add_child(http)
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
 		var body = parsed
 		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("data", null)) == TYPE_DICTIONARY:
 			body = parsed["data"]
-		if code == 401 or (typeof(body) == TYPE_DICTIONARY and str(body.get("logged_on", "")) == "false"):
+		if (code == 401 and token == jwt) or (typeof(body) == TYPE_DICTIONARY and str(body.get("logged_on", "")) == "false"):
 			_reporting = false
 		http.queue_free()
 	))
-	var err := http.request(_api() + "/private/library/" + game_uid.uri_encode() + "/playtime", ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
+	var err := http.request(_api() + "/private/library/" + game_uid.uri_encode() + "/playtime", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"seconds": seconds}))
 	if err != OK:
 		http.queue_free()
 
@@ -801,7 +852,8 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 		if gen != _steam_gen:
 			http.queue_free()
 			return
-		_note_http(code)
+		# The ticket is the only credential sent; refusing it says nothing about the Blazium login.
+		_note_http(code, "")
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			steam_sign_in_failed.emit(_error_text(body, "Steam sign-in failed"))
@@ -809,7 +861,9 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 			steam_token = str(body.get("token", ""))
 			steam_id = str(body.get("steam_id", ""))
 			# Scoped tokens may have come from the Steam session this one replaces.
-			forget_scoped_tokens()
+			# Scoped tokens come from the Steam session only when there is no Blazium login.
+			if jwt == "":
+				forget_scoped_tokens()
 			if steam_token == "":
 				steam_sign_in_failed.emit("Steam sign-in had no token")
 			else:
@@ -842,8 +896,6 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 		"build_id": build,
 		"log": _bug_log(log_text),
 	}
-	if _session_active and has_consent("usage"):
-		fields["session_id"] = get_session_id()
 	var shot := {}
 	if screenshot_path != "":
 		shot = _read_screenshot(screenshot_path, MAX_SCREENSHOT_BYTES if token != "" and not web else MAX_PUBLIC_SCREENSHOT_BYTES)
@@ -851,7 +903,7 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 			bug_report_incomplete.emit("screenshot", str(shot["error"]))
 			shot = {}
 	if web:
-		var params := {"message": message, "log": fields["log"], "client_version": fields["client_version"], "engine": "godot", "build_id": build, "session_id": str(fields.get("session_id", ""))}
+		var params := {"message": message, "log": fields["log"], "client_version": fields["client_version"], "engine": "godot", "build_id": build}
 		# The same text sent again after an error keeps its id, so the developer gets one ticket.
 		if _web_bug.get("message", "") != message:
 			_web_bug = {"message": message, "id": LaunchQueue.new_id()}
@@ -966,10 +1018,16 @@ func _save_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary)
 	return stored
 
 func _send_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary, saved: bool) -> void:
-	var token := "" if owner == "" else (steam_token if steam_token != "" else jwt)
+	# A signal handler can change the login. A player's report never goes out under another one.
+	if owner != "" and owner != _bug_owner():
+		_bug_answer(key, owner, fields, shot, saved, 0, null)
+		return
+	var steam := owner != "" and steam_token != ""
+	var token := "" if owner == "" else (steam_token if steam else jwt)
+	var login := "" if steam else token
 	var boundary := "blazium-" + LaunchQueue.new_id()
 	var body := PackedByteArray()
-	for name in ["message", "client_version", "os", "arch", "session_id", "log"]:
+	for name in ["message", "client_version", "os", "arch", "log"]:
 		if str(fields.get(name, "")) != "":
 			_part(body, boundary, name, str(fields[name]))
 	if not shot.is_empty():
@@ -984,15 +1042,17 @@ func _send_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary,
 	])
 	if str(fields.get("build_id", "")) != "":
 		headers.append("X-Build-Id: " + str(fields["build_id"]))
-	var http := HTTPRequest.new()
+	var http := _add_request(steam)
+	if http == null:
+		_bug_answer(key, owner, fields, shot, saved, 0, null)
+		return
 	http.timeout = 120.0
 	# A game is usually paused while its bug form is open.
 	http.process_mode = Node.PROCESS_MODE_ALWAYS
-	add_child(http)
 	_bug_sending[key] = http
 	var on_reply := func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		if token != "":
-			_note_http(code)
+			_note_http(code, login)
 		http.queue_free()
 		_bug_sending.erase(key)
 		_bug_answer(key, owner, fields, shot, saved, code if result == HTTPRequest.RESULT_SUCCESS else 0, _data(raw))
@@ -1002,7 +1062,7 @@ func _send_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary,
 		err = http.request_raw(_api() + "/public/bugs", headers, HTTPClient.METHOD_POST, body)
 	else:
 		headers.append("Authorization: Bearer " + token)
-		http.request_completed.connect(_bind_reply(http, on_reply, token == steam_token))
+		http.request_completed.connect(_bind_reply(http, on_reply, steam))
 		err = http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs", headers, HTTPClient.METHOD_POST, body)
 	if err != OK:
 		http.queue_free()
@@ -1055,21 +1115,24 @@ func ack_bug_notices(uids: Array) -> void:
 	_bug_notice("POST", JSON.stringify({"uids": uids}))
 
 func _bug_notice(method: String, raw_body: String) -> void:
-	var token := steam_token if steam_token != "" else jwt
+	var steam := steam_token != ""
+	var token := steam_token if steam else jwt
+	var login := "" if steam else token
 	if token == "" or not _valid_uid(game_uid):
 		bug_notices_failed.emit("Sign in before reading bug notices")
 		return
-	var http := HTTPRequest.new()
-	add_child(http)
+	var http := _add_request(steam)
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, login)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			bug_notices_failed.emit(_error_text(body, "Bug notices were refused"))
 		else:
 			bug_notices_ready.emit(body)
 		http.queue_free()
-	, token == steam_token))
+	, steam))
 	var verb := HTTPClient.METHOD_GET if method == "GET" else HTTPClient.METHOD_POST
 	var path := "/bugs/notices" if method == "GET" else "/bugs/notices/ack"
 	var headers := PackedStringArray(["Authorization: Bearer " + token, "Content-Type: application/json", "X-App-Id: " + game_uid])
@@ -1134,10 +1197,12 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 		query += "?edition=" + edition.uri_encode()
 	if listing_uid != "":
 		query += ("&" if query != "" else "?") + "listing=" + listing_uid.uri_encode()
-	var http := HTTPRequest.new()
-	add_child(http)
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			ownership_failed.emit(_error_text(body, "Ownership check failed"))
@@ -1145,7 +1210,7 @@ func ownership(edition: String = "", listing_uid: String = "") -> void:
 			ownership_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/games/" + game_uid.uri_encode() + "/ownership" + query, ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Reads this player's unlocked achievements and stat values.
 func progress() -> void:
@@ -1159,10 +1224,12 @@ func progress() -> void:
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before reading progress")
 		return
-	var http := HTTPRequest.new()
-	add_child(http)
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(body, "Progress read failed"))
@@ -1170,7 +1237,7 @@ func progress() -> void:
 			progress_ready.emit(body)
 		http.queue_free()
 	))
-	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + jwt], HTTPClient.METHOD_GET)
+	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
 ## Sets this player's status when presence_writers includes client. A lobby signature is not sent.
 func set_presence(status: String) -> void:
@@ -1200,7 +1267,7 @@ func set_presence(status: String) -> void:
 		if token != jwt:
 			http.queue_free()
 			return
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(body, "Presence was refused"))
@@ -1236,21 +1303,24 @@ func ack_patch_notices(uids: Array) -> void:
 	_patch("POST", JSON.stringify({"uids": uids}))
 
 func _patch(method: String, raw_body: String) -> void:
-	var token := steam_token if steam_token != "" else jwt
+	var steam := steam_token != ""
+	var token := steam_token if steam else jwt
+	var login := "" if steam else token
 	if token == "" or not _valid_uid(game_uid):
 		patch_notices_failed.emit("Sign in before reading patch notes")
 		return
-	var http := HTTPRequest.new()
-	add_child(http)
+	var http := _add_request(steam)
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, login)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			patch_notices_failed.emit(_error_text(body, "Patch notes were refused"))
 		else:
 			patch_notices_ready.emit(body)
 		http.queue_free()
-	, token == steam_token))
+	, steam))
 	var verb := HTTPClient.METHOD_GET if method == "GET" else HTTPClient.METHOD_POST
 	var path := "/patch/notices" if method == "GET" else "/patch/notices/ack"
 	http.request(_api() + "/games/" + game_uid.uri_encode() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], verb, raw_body)
@@ -1293,10 +1363,12 @@ func _item(path: String, body: Dictionary) -> void:
 	if jwt == "" or not _valid_uid(game_uid):
 		item_failed.emit("Sign in before changing items")
 		return
-	var http := HTTPRequest.new()
-	add_child(http)
+	var token := jwt
+	var http := _add_request()
+	if http == null:
+		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			item_failed.emit(_error_text(parsed, "The item action was refused"))
@@ -1304,7 +1376,7 @@ func _item(path: String, body: Dictionary) -> void:
 			item_completed.emit(parsed)
 		http.queue_free()
 	))
-	http.request(_api() + path, ["Authorization: Bearer " + jwt, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
+	http.request(_api() + path, ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(body))
 
 func unlock_achievement(slug: String) -> void:
 	if OS.get_name() == "Web":
@@ -1348,11 +1420,11 @@ func is_using_engine_analytics() -> bool:
 		return true
 	return false
 
-## Resolves the build ID automatically from explicit override, node property, .blazium-build.yml,
-## ProjectSettings (blazium/game/build_id, application/analytics/build_id, application/config/version),
-## or Blazium Engine's Analytics singleton.
+## Resolves the build ID automatically from explicit override, node property, the Web play page meta tag,
+## .blazium-build.yml, ProjectSettings (blazium/game/build_id, application/analytics/build_id,
+## application/config/version), or Blazium Engine's Analytics singleton.
 func resolve_build_id(explicit: String = "") -> String:
-	return _analytics.resolve_build_id(explicit, analytics_build_id, _engine_analytics_singleton())
+	return _analytics.resolve_build_id(explicit, analytics_build_id, _engine_analytics_singleton(), PackedStringArray(), _resolve_web_build_id())
 
 ## Sets analytics/telemetry consent and persists the choice under user://.
 ## Accepts a bool (applies to all four categories) or a Dictionary with any of:
@@ -1365,8 +1437,42 @@ func set_consent(consent: Variant) -> Dictionary:
 		eng.call("set_consent", bool(updated.get("usage", false)))
 	if not bool(updated.get("usage", false)):
 		_purge_local_analytics_data()
+	_apply_error_consent()
 	consent_changed.emit(updated)
 	return updated
+
+## Starts counting script errors and unclean exits. Runs by itself when report_errors is on.
+## Returns false when it is not needed here: in the editor, in the browser player (the page does it),
+## with Blazium Engine's own collection, or when another node of this kind already does it.
+func start_error_reports() -> bool:
+	if is_instance_valid(_errors):
+		return true
+	if OS.has_feature("editor") and not analytics_test_mode:
+		return false
+	if OS.get_name() == "Web" or not _valid_uid(game_uid) or get_tree().get_first_node_in_group("blazium_errors") != null:
+		return false
+	if Engine.has_singleton("Analytics") and bool(ProjectSettings.get_setting("application/analytics/script_errors", false)):
+		return false
+	_errors = ErrorReporter.new()
+	_errors.add_to_group("blazium_errors")
+	_errors.game_uid = game_uid
+	_errors.build_id = resolve_build_id()
+	_errors.api = _api()
+	_errors.envelope = _analytics.envelope_hints(analytics_test_mode)
+	_errors.engine_version = AnalyticsHelper.engine_version_string()
+	_errors.allowed = has_consent
+	_errors.answered = is_consent_set
+	# The crash reporter of Blazium Engine sees the crash itself.
+	var native: Object = Engine.get_singleton("CrashReporter") if Engine.has_singleton("CrashReporter") else null
+	_errors.watch_exits = native == null or not native.has_method("is_breakpad_enabled") or not bool(native.call("is_breakpad_enabled"))
+	add_child(_errors, false, Node.INTERNAL_MODE_BACK)
+	return true
+
+func _apply_error_consent() -> void:
+	if is_instance_valid(_errors):
+		_errors.refresh_consent()
+	elif not has_consent("errors") or not has_consent("crashes"):
+		ErrorReporter.delete_files()
 
 ## Returns {"status": "unset"|"set", "crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 func get_consent() -> Dictionary:
@@ -1407,6 +1513,7 @@ func delete_my_data() -> Dictionary:
 	if eng != null and eng.has_method("set_consent"):
 		eng.call("set_consent", false)
 	_purge_local_analytics_data()
+	_apply_error_consent()
 	_launch.session = LaunchQueue.new_id()
 	var result := {
 		"ok": true,
@@ -1456,6 +1563,149 @@ func set_player_group(group: String, experiment: String = "", variant: String = 
 func set_config_version(version: String) -> void:
 	_config_version = AnalyticsHelper.clean_text(version).strip_edges()
 
+## ---- Remote config (works without sign-in and without analytics consent) -------------------------
+
+func _ensure_remote_config_loaded() -> void:
+	if not _valid_uid(game_uid):
+		return
+	if _remote_config.open_cache(game_uid):
+		var cached_ver := _remote_config.get_version()
+		if cached_ver != "" and _config_version == "":
+			_config_version = cached_ver
+
+func _tick_remote_config(delta: float) -> void:
+	if not auto_refresh_config or config_refresh_seconds <= 0.0 or not _valid_uid(game_uid):
+		return
+	_config_refresh_accum += delta
+	var interval := maxf(30.0, config_refresh_seconds)
+	if _config_refresh_accum < interval:
+		return
+	_config_refresh_accum = 0.0
+	refresh_config()
+
+func _config_rollout_key() -> String:
+	# Remote config never requires analytics consent and never sends an install ID
+	# when analytics is declined or anonymous. Only when explicit usage consent is on
+	# and anonymous_analytics is false do we send a salted one-way hash for percentage rollouts.
+	if anonymous_analytics or not has_consent("usage") or not _analytics.can_create_install_id():
+		return ""
+	var dev := device_uid()
+	if dev == "":
+		return ""
+	return ("rc:v1:" + game_uid + ":" + dev).sha256_text()
+
+## Non-blocking fetch of the game's live remote configuration from GET /api/v1/public/config.
+## Uses ETag / If-None-Match so unchanged configs return 304 quickly, persists the latest copy
+## on disk for offline restarts, updates config_version for analytics events, and emits
+## config_updated when values change. Never blocks game startup and works even if analytics
+## consent was declined (without sending an install id).
+func refresh_config(explicit_build_id: String = "") -> void:
+	if _config_fetching or not _valid_uid(game_uid) or not is_inside_tree():
+		return
+	_ensure_remote_config_loaded()
+	var resolved_build := resolve_build_id(explicit_build_id)
+	if not LaunchQueue.valid_build_id(resolved_build):
+		resolved_build = "dev"
+	var manifest := _analytics.read_build_manifest()
+	var channel := AnalyticsHelper.normalized_channel(str(manifest.get("channel", "")))
+	var platform := str(manifest.get("os", AnalyticsHelper.normalized_os()))
+	var lang := OS.get_locale()
+	var stats := _analytics.get_device_stats()
+	var has_new_player := has_consent("usage")
+	var is_new_player := int(stats.get("sessions", 0)) <= 1
+	var rollout_key := _config_rollout_key()
+	var url := RemoteConfigHelper.build_request_url(
+		_api(),
+		game_uid,
+		resolved_build,
+		platform,
+		channel,
+		lang,
+		has_new_player,
+		is_new_player,
+		rollout_key
+	)
+	var headers := PackedStringArray([
+		"Accept: application/json",
+		"X-App-Id: " + game_uid,
+		"X-Build-Id: " + resolved_build,
+	])
+	var etag := _remote_config.get_etag()
+	if etag != "":
+		headers.append("If-None-Match: " + etag)
+	_config_fetching = true
+	var target_game := game_uid
+	var http := HTTPRequest.new()
+	_config_http = http
+	http.timeout = 10.0
+	http.max_redirects = 0
+	http.body_size_limit = RemoteConfigHelper.MAX_CACHE_BYTES
+	add_child(http)
+	http.request_completed.connect(func(result: int, code: int, reply_headers: PackedStringArray, raw: PackedByteArray) -> void:
+		http.queue_free()
+		if _config_http == http:
+			_config_http = null
+		_config_fetching = false
+		if target_game != game_uid or result != HTTPRequest.RESULT_SUCCESS:
+			return
+		if code == 304:
+			return
+		if code < 200 or code >= 300:
+			return
+		var parsed = JSON.parse_string(raw.get_string_from_utf8())
+		if typeof(parsed) != TYPE_DICTIONARY:
+			return
+		var reply_etag := RemoteConfigHelper.extract_header(reply_headers, "etag")
+		var changed := _remote_config.apply_response(parsed, reply_etag)
+		var ver := _remote_config.get_version()
+		if ver != "":
+			_config_version = ver
+		if changed:
+			config_updated.emit(_remote_config.get_all(), _remote_config.get_version())
+	)
+	if http.request(url, headers, HTTPClient.METHOD_GET) != OK:
+		http.queue_free()
+		if _config_http == http:
+			_config_http = null
+		_config_fetching = false
+
+func get_config_string(key: String, default_value: String = "") -> String:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_string(key, default_value)
+
+func get_config_number(key: String, default_value: float = 0.0) -> float:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_number(key, default_value)
+
+func get_config_int(key: String, default_value: int = 0) -> int:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_int(key, default_value)
+
+func get_config_bool(key: String, default_value: bool = false) -> bool:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_bool(key, default_value)
+
+func get_config_json(key: String, default_value: Variant = {}) -> Variant:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_json(key, default_value)
+
+func get_config_version() -> String:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_version()
+
+func get_all_config() -> Dictionary:
+	_ensure_remote_config_loaded()
+	return _remote_config.get_all()
+
+func has_config_key(key: String) -> bool:
+	_ensure_remote_config_loaded()
+	return _remote_config.has_key(key)
+
+func clear_config_cache() -> bool:
+	_ensure_remote_config_loaded()
+	_config_version = ""
+	return _remote_config.clear_cache()
+
 func get_session_id() -> String:
 	if is_using_engine_analytics():
 		var eng := _engine_analytics_singleton()
@@ -1488,6 +1738,8 @@ func start_session(explicit_build_id: String = "") -> String:
 			if typeof(cfg) == TYPE_DICTIONARY:
 				return str(cfg.get("session_id", _launch.session))
 		return _launch.session
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	var resolved_build := resolve_build_id(explicit_build_id)
 	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build):
 		progress_failed.emit("Set game_uid and a valid build ID before starting a session")
@@ -1504,7 +1756,13 @@ func start_session(explicit_build_id: String = "") -> String:
 			"seconds": int(unclosed["seconds"]),
 			"anonymous": bool(unclosed["anonymous"]),
 		})
-	var sid := LaunchQueue.new_id(_device_uid)
+	var sid := ""
+	if _is_web_platform():
+		var page_sid := _web_meta("blazium-session-id").to_lower()
+		if LaunchQueue.valid_hex32(page_sid) and page_sid != _device_uid and page_sid != str(unclosed.get("session_id", "")):
+			sid = page_sid
+	if sid == "":
+		sid = LaunchQueue.new_id(_device_uid)
 	_launch.session = sid
 	var now_unix := int(Time.get_unix_time_from_system())
 	_session_active = true
@@ -1523,7 +1781,7 @@ func start_session(explicit_build_id: String = "") -> String:
 		"client_time": now_unix,
 		"anonymous": anon,
 	})
-	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+	if _open_launch_queue() and _launch.append(rows, _is_web_platform()):
 		if _launch.ready() or analytics_test_mode:
 			flush_standard_events()
 	return sid
@@ -1561,9 +1819,9 @@ func end_session(reason: String = "") -> void:
 			"client_time": now_unix,
 			"anonymous": _analytics_anonymous(),
 		})
-	if _open_launch_queue() and _launch.append(rows, OS.get_name() == "Web"):
+	if _open_launch_queue() and _launch.append(rows, _is_web_platform()):
 		if is_inside_tree():
-			flush_standard_events(reason == "quit" and OS.get_name() == "Web")
+			flush_standard_events(reason == "quit" and _is_web_platform())
 
 func _record_auto_boot_ok() -> void:
 	if _boot_ok_sent or not _session_active or not has_consent("usage") or is_using_engine_analytics():
@@ -1687,7 +1945,7 @@ func _on_web_visibility_event(args: Array) -> void:
 func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -> void:
 	var clean_name := AnalyticsHelper.clean_text(event_name).strip_edges()
 	if clean_name == "" or clean_name.length() > 128 or clean_name == "crash":
-		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'")
+		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'. Set report_errors to true to report script errors and unclean exits.")
 		return
 	var consent_cat := str(opts.get("consent_category", "usage"))
 	if not has_consent(consent_cat):
@@ -1868,7 +2126,8 @@ func purchase(currency: String, amount_cents: int, item_id: String, item_type: S
 		props["transaction_id"] = transaction_id.strip_edges()
 	track("purchase", props)
 
-## Records an advertisement lifecycle event.
+## Records an advertisement lifecycle event on every platform (desktop, web, and mobile).
+## Canonical actions: "request", "loaded", "shown", "clicked", "reward", "failed".
 func ad_event(action: String, ad_type: String, network: String = "", placement: String = "", extra: Dictionary = {}) -> void:
 	var act := action.strip_edges().to_lower()
 	var kind := ad_type.strip_edges().to_lower()
@@ -1878,6 +2137,12 @@ func ad_event(action: String, ad_type: String, network: String = "", placement: 
 	var props := extra.duplicate()
 	props["action"] = act
 	props["ad_type"] = kind
+	if props.has("currency"):
+		var cur := str(props["currency"]).strip_edges().to_upper()
+		if cur != "":
+			props["currency"] = cur
+		else:
+			props.erase("currency")
 	if network.strip_edges() != "":
 		props["network"] = network.strip_edges()
 	if placement.strip_edges() != "":
@@ -2084,7 +2349,7 @@ func _flush_signed_in_events() -> void:
 		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_event_flushing = false
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
 			if owner == [_login_gen, session_epoch]:
@@ -2155,6 +2420,8 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 					props.erase("event")
 					eng.call("track", kind, props)
 		return
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	var resolved_build := resolve_build_id(build_id)
 	if not _valid_uid(game_uid) or not LaunchQueue.valid_build_id(resolved_build) or event_names.is_empty() or event_names.size() > 100:
 		progress_failed.emit("Send 1 to 100 launch events with the build ID")
@@ -2164,7 +2431,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		var info: Dictionary = entry if typeof(entry) == TYPE_DICTIONARY else {"event": str(entry)}
 		var kind := str(info.get("event", ""))
 		if kind not in ["session_start", "boot_ok", "first_input", "session_end", "quit"]:
-			progress_failed.emit("Choose a launch event. Use the crash reporter for crashes.")
+			progress_failed.emit("Choose a launch event: session_start, boot_ok, first_input, session_end or quit. Set report_errors to true to report script errors and unclean exits.")
 			return
 		var record := {"event": kind, "build_id": resolved_build, "anonymous": anonymous or jwt == ""}
 		if kind == "session_end":
@@ -2172,13 +2439,37 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		elif kind in ["boot_ok", "first_input"]:
 			record["ms"] = clampi(int(info.get("ms", Time.get_ticks_msec())), 0, 600000)
 		events.append(record)
-	if not _open_launch_queue() or not _launch.append(events, OS.get_name() == "Web"):
+	if not _open_launch_queue() or not _launch.append(events, _is_web_platform()):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
-	if _launch.ready() or analytics_test_mode:
+	# A saved launch cannot prove its player in the next run, so it does not wait.
+	var booted := events.any(func(row): return row["event"] == "boot_ok") and _may_count_launches()
+	if booted or _launch.ready() or analytics_test_mode:
 		flush_standard_events()
 
+## The store counts a launch when it comes with an "events" token. Only a signed-in player who agreed to
+## analytics gets one, and only for launch events of this sign-in. Everything else is sent without it.
+func _may_count_launches() -> bool:
+	return jwt != "" and OS.get_name() != "Web" and has_consent("usage") and not _analytics_anonymous() \
+			and _launch.has_fresh() and not analytics_test_mode and _is_player_build()
+
+func _is_player_build() -> bool:
+	return not OS.has_feature("editor") and not OS.is_debug_build()
+
+func _launch_token() -> String:
+	if Time.get_ticks_msec() < _launch_token_retry:
+		return ""
+	var gen := _login_gen
+	var reply := await request_scoped_token("events")
+	if bool(reply.get("ok", false)):
+		return str(reply["token"])
+	if gen == _login_gen:
+		_launch_token_retry = Time.get_ticks_msec() + 10 * 60 * 1000
+	return ""
+
 func _open_launch_queue() -> bool:
+	if _is_web_platform() and not _valid_uid(game_uid):
+		game_uid = _resolve_web_game_uid()
 	if not _valid_uid(game_uid):
 		return false
 	# Public /public/events rows carry no credentials or user IDs on disk, so partitioning by game_uid
@@ -2186,6 +2477,7 @@ func _open_launch_queue() -> bool:
 	var partition := game_uid
 	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
 		_cancel_launch_request()
+	_launch.provable = jwt != "" and not _analytics_anonymous()
 	return _launch.open_queue(partition)
 
 func _current_launch_request(owner: Array) -> bool:
@@ -2233,19 +2525,89 @@ func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 
 	})
 	events_flushed.emit(accepted)
 
+func _is_web_platform() -> bool:
+	return OS.get_name() == "Web"
+
+func _web_meta(meta_name: String) -> String:
+	if not _is_web_platform() or not Engine.has_singleton("JavaScriptBridge"):
+		return ""
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return ""
+	var js := "(function(n){try{var m=typeof document!=='undefined'&&document.querySelector('meta[name=\"'+n+'\"]');return m?String(m.content||'').trim():'';}catch(e){return '';}})(%s)" % JSON.stringify(meta_name)
+	var raw = bridge.eval(js, true)
+	return str(raw).strip_edges() if raw != null else ""
+
+func _web_hostname() -> String:
+	if not _is_web_platform() or not Engine.has_singleton("JavaScriptBridge"):
+		return ""
+	var bridge = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return ""
+	var raw = bridge.eval("typeof window!=='undefined'&&window.location?String(window.location.hostname||''):''", true)
+	return str(raw).strip_edges().to_lower() if raw != null else ""
+
+func _resolve_web_game_uid() -> String:
+	if not _is_web_platform():
+		return ""
+	if is_inside_tree():
+		var bridge = get_node_or_null("/root/BlaziumBridge")
+		if bridge != null and typeof(bridge.get("init_data")) == TYPE_DICTIONARY:
+			var game_info = bridge.init_data.get("game", {})
+			if typeof(game_info) == TYPE_DICTIONARY:
+				var from_init := str(game_info.get("uid", "")).strip_edges()
+				if _valid_uid(from_init):
+					return from_init
+	var from_meta := _web_meta("blazium-app-id")
+	if _valid_uid(from_meta):
+		return from_meta
+	var host := _web_hostname()
+	if host.ends_with(".play.blazium.online"):
+		var sub := host.substr(0, host.length() - ".play.blazium.online".length())
+		if _valid_uid(sub):
+			return sub
+	return ""
+
+func _resolve_web_build_id() -> String:
+	if not _is_web_platform():
+		return ""
+	var from_meta := _web_meta("blazium-build-id")
+	if LaunchQueue.valid_build_id(from_meta):
+		return from_meta
+	if is_inside_tree():
+		var bridge = get_node_or_null("/root/BlaziumBridge")
+		if bridge != null and typeof(bridge.get("init_data")) == TYPE_DICTIONARY:
+			var game_info = bridge.init_data.get("game", {})
+			if typeof(game_info) == TYPE_DICTIONARY:
+				var b := str(game_info.get("build_id", game_info.get("build_uid", ""))).strip_edges()
+				if LaunchQueue.valid_build_id(b):
+					return b
+	return ""
+
 func _has_web_bridge() -> bool:
-	if OS.get_name() != "Web" or not is_inside_tree():
+	if not _is_web_platform() or not is_inside_tree():
 		return false
 	var bridge = get_node_or_null("/root/BlaziumBridge")
 	return bridge != null and bridge.has_method("is_web_bridged") and bool(bridge.is_web_bridged())
 
+func _is_web_signed_in() -> bool:
+	if not _has_web_bridge():
+		return false
+	var bridge = get_node_or_null("/root/BlaziumBridge")
+	if bridge == null or typeof(bridge.get("init_data")) != TYPE_DICTIONARY:
+		return false
+	var player = bridge.init_data.get("player", null)
+	return typeof(player) == TYPE_DICTIONARY and bool(player.get("signed_in", false))
+
 func _flush_web_keepalive() -> bool:
-	if OS.get_name() != "Web" or not has_consent("usage") or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
+	if not _is_web_platform() or not has_consent("usage") or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return false
 	var bridge = Engine.get_singleton("JavaScriptBridge") if Engine.has_singleton("JavaScriptBridge") else null
 	if bridge == null:
 		return false
 	var hints := _analytics.envelope_hints(analytics_test_mode)
+	if _config_version != "":
+		hints["config_version"] = _config_version
 	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT)
 	if snapshot.is_empty():
 		return false
@@ -2260,11 +2622,12 @@ func _flush_web_keepalive() -> bool:
 		JSON.stringify(url), JSON.stringify(body_json), JSON.stringify(game_uid), JSON.stringify(build)
 	]
 	js += "if(typeof fetch==='function'){fetch(u,{method:'POST',headers:h,body:b,keepalive:true,mode:'cors',credentials:'omit'}).catch(function(){});return 1;}"
-	if LaunchQueue.is_launch_only(batch) and _has_web_bridge():
+	if LaunchQueue.is_launch_only(batch) and _has_web_bridge() and _is_web_signed_in():
 		var bridge_body := JSON.stringify(LaunchQueue.bridge_request(batch))
 		js += "if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){return navigator.sendBeacon('/blazium/progress/write',new Blob([%s],{type:'application/json'}))?1:0;}" % JSON.stringify(bridge_body)
 	js += "}catch(e){}return 0;})();"
-	return bool(bridge.eval(js, true))
+	var eval_res = bridge.eval(js, true)
+	return eval_res != null and bool(eval_res)
 
 ## Begins a non-blocking send of the persistent analytics queue. New events stay queued during the request.
 func flush_standard_events(keepalive: bool = false) -> void:
@@ -2275,27 +2638,43 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		return
 	if not has_consent("usage"):
 		return
-	if keepalive and OS.get_name() == "Web":
+	var web := _is_web_platform()
+	if keepalive and web:
 		_flush_web_keepalive()
 		return
 	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return
-	var web := OS.get_name() == "Web"
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
 	var hints := _analytics.envelope_hints(analytics_test_mode)
-	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
+	if _config_version != "":
+		hints["config_version"] = _config_version
+	var owner := [_login_gen, session_epoch, game_uid, _launch]
+	var token := ""
+	if _may_count_launches():
+		_launch.busy = true
+		token = await _launch_token()
+		owner[3].busy = false
+		if not _current_launch_request(owner):
+			return
+		if not _may_count_launches():
+			token = ""
+	var snapshot: Dictionary = _launch.snapshot(dev, web, hints, 0, token != "")
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
-	var owner := [_login_gen, session_epoch, game_uid, _launch]
-	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge():
-		# Stay on the signed play origin for Web launch milestones when hosted in the play frame.
+	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge() and _is_web_signed_in():
+		# Signed-in play-page launches can relay on the play origin; signed-out, embedded and
+		# shared plays get 403 from loadPlaySession, so fall through to /public/events.
 		var result := await _bridge_call("player.events", LaunchQueue.bridge_request(batch))
 		if not _current_launch_request(owner):
 			return
-		var reply := _bridge_data(result) if bool(result.get("ok", false)) else {}
-		_finish_launch_batch(batch, reply)
-		return
+		if bool(result.get("ok", false)):
+			_finish_launch_batch(batch, _bridge_data(result))
+			return
+		var err_code := str(result.get("error", {}).get("code", ""))
+		if err_code != "AUTH_REQUIRED" and err_code != "NO_HOST":
+			_finish_launch_batch(batch, {})
+			return
 	var http := HTTPRequest.new()
 	_launch_http = http
 	http.timeout = 15.0
@@ -2319,6 +2698,8 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		_finish_launch_batch(batch, reply, retry_after)
 	)
 	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
+	if token != "":
+		headers.append("Authorization: Bearer " + token)
 	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:
 		http.queue_free()
 		_finish_launch_batch(batch, {})
@@ -2366,7 +2747,7 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 		if token != jwt:
 			http.queue_free()
 			return
-		_note_http(code)
+		_note_http(code, token)
 		var body := _data(raw)
 		if code < 200 or code >= 300 or typeof(body) != TYPE_DICTIONARY:
 			return
@@ -2427,7 +2808,7 @@ func server_progress(server_key: String, user_uid: String) -> Dictionary:
 	if result.size() < 4:
 		return {"ok": false, "error": "Progress read failed"}
 	var code: int = result[1]
-	_note_http(code)
+	_note_http(code, "")
 	var parsed = _data(result[3])
 	if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 		return {"ok": false, "error": _error_text(parsed, "Progress read failed")}
@@ -2440,7 +2821,7 @@ func _server_progress(server_key: String, body: Dictionary) -> void:
 	var http := HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, "")
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Progress write failed"))
@@ -2466,7 +2847,7 @@ func _progress(body: Dictionary, token: String = "", game: String = "") -> void:
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code)
+		_note_http(code, token)
 		var parsed := _data(raw)
 		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
 			progress_failed.emit(_error_text(parsed, "Progress write failed"))
@@ -2495,9 +2876,9 @@ func _part(body: PackedByteArray, boundary: String, name: String, value: String)
 ## origin that served it (POST /blazium/token), which proves the play session with its own cookie.
 func request_scoped_token(audience: String) -> Dictionary:
 	var want := audience.strip_edges().to_lower()
-	if want != "sapi" and want != "lobby" and want != "server":
-		return _token_failure("bad_audience", "audience must be sapi, lobby or server")
-	if OS.get_name() == "Web" and want == "server":
+	if want != "sapi" and want != "lobby" and want != "server" and want != "events":
+		return _token_failure("bad_audience", "audience must be sapi, lobby, server or events")
+	if OS.get_name() == "Web" and want in ["server", "events"]:
 		return _token_failure("bad_audience", "a browser game asks for sapi or lobby")
 	var held = _scoped_tokens.get(want, null)
 	if typeof(held) == TYPE_DICTIONARY and Time.get_ticks_msec() < int(held.get("until", 0)):
@@ -2506,11 +2887,14 @@ func request_scoped_token(audience: String) -> Dictionary:
 	var url := ""
 	var headers := PackedStringArray(["Content-Type: application/json"])
 	var body := ""
+	var login := ""
+	var play_session := false
 	if jwt != "":
 		if not _valid_uid(game_uid):
 			return _token_failure("bad_request", "blazium/game/game_uid must be the project UUID")
 		url = _api() + "/private/games/" + game_uid.uri_encode() + "/tokens"
-		headers.append("Authorization: Bearer " + jwt)
+		login = jwt
+		headers.append("Authorization: Bearer " + login)
 		body = JSON.stringify({"audience": want})
 	elif steam_token != "" and _valid_uid(game_uid):
 		# A Steam-only player has no Blazium login. The Steam session asks for the same short-lived token
@@ -2518,6 +2902,7 @@ func request_scoped_token(audience: String) -> Dictionary:
 		url = _api() + "/steam/" + game_uid.uri_encode() + "/tokens"
 		body = JSON.stringify({"token": steam_token, "audience": want})
 	elif OS.get_name() == "Web":
+		play_session = true
 		url = _web_token_url()
 		if url == "":
 			return _token_failure("no_host", "this page cannot ask for a token")
@@ -2529,6 +2914,10 @@ func request_scoped_token(audience: String) -> Dictionary:
 	var http := HTTPRequest.new()
 	http.timeout = 15.0
 	add_child(http)
+	# add_child can run game code that signs someone else in; the headers hold the previous login.
+	if gens != [_login_gen, _steam_gen, _scoped_gen]:
+		http.queue_free()
+		return _token_failure("session_changed", "the sign-in changed while the token was requested")
 	var err := http.request(url, headers, HTTPClient.METHOD_POST, body)
 	if err != OK:
 		http.queue_free()
@@ -2541,8 +2930,11 @@ func request_scoped_token(audience: String) -> Dictionary:
 		return _token_failure("service_unavailable", "the token service could not be reached")
 	var code: int = result[1]
 	var parsed = JSON.parse_string((result[3] as PackedByteArray).get_string_from_utf8())
-	if code == 401:
-		_note_http(code)
+	if code == 401 and play_session:
+		# A browser game has no login; the play origin's cookie is the session this refusal ends.
+		_session_over()
+	else:
+		_note_http(code, login)
 	if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY or str(parsed.get("token", "")) == "":
 		var key := "http_%d" % code
 		if typeof(parsed) == TYPE_DICTIONARY and str(parsed.get("code", "")) != "":
@@ -2589,9 +2981,15 @@ func _web_token_url() -> String:
 		return ""
 	return origin + "/blazium/token"
 
-func _note_http(code: int) -> void:
-	if code != 401:
+## Call with every reply. login is the Blazium login the request was authorized with, taken when the
+## request was made, or "" when it sent none (a Steam ticket or session, a server key, no credential).
+## Only a 401 for the current login ends it: any other refusal fails that call alone.
+func _note_http(code: int, login: String) -> void:
+	if code != 401 or login == "" or login != jwt:
 		return
+	_session_over()
+
+func _session_over() -> void:
 	forget_scoped_tokens()
 	_reporting = false
 	if _session_expired_sent:

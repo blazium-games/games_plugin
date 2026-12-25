@@ -13,7 +13,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Addon check
         run: |
           set -euo pipefail
@@ -45,6 +45,10 @@ jobs:
         run: python tests/service_contract_test.py
       - name: Analytics contract and Godot 4.3 compatibility
         run: python tests/analytics_contract_test.py
+      - name: Native class name on Blazium Engine
+        run: python tests/class_name_contract_test.py
+      - name: Remote config contract
+        run: python tests/remote_config_contract_test.py
       - name: No local paths or library source
         run: |
           python3 - <<'PY'

@@ -2,7 +2,8 @@ extends Control
 ## Example scene exercising every BlaziumGames analytics, session and consent call.
 ## Works in stock Godot 4.3+ and Blazium Engine (delegates to Analytics singleton when active).
 
-@onready var blazium: BlaziumGames = $BlaziumGames
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
+@onready var blazium: GamesScript = $BlaziumGames
 @onready var log_output: RichTextLabel = $Margin/Root/LogOutput
 @onready var status_label: Label = $Margin/Root/StatusLabel
 
@@ -138,8 +139,9 @@ func _demo_purchase() -> void:
 	_log("purchase('USD', 499, 'starter_pack')")
 
 func _demo_ad_event() -> void:
-	blazium.ad_event("reward_received", "rewarded", "admob", "continue_screen", {"seconds": 30})
-	_log("ad_event('reward_received', 'rewarded')")
+	blazium.ad_event("shown", "rewarded", "admob", "continue_screen", {"revenue": 0.04, "currency": "USD", "seconds": 30})
+	blazium.ad_event("reward", "rewarded", "admob", "continue_screen")
+	_log("ad_event('shown'/'reward', 'rewarded')")
 
 func _demo_error_event() -> void:
 	blazium.error_event("warning", "Shop catalog fallback used", "shop_panel.gd:42")

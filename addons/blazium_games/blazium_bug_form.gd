@@ -1,8 +1,8 @@
 class_name BlaziumBugForm
 extends CanvasLayer
 
-## A ready-made "Report a bug" form. It takes a picture of the game before it opens, shows it, and lets
-## the player leave it out. Put it anywhere in the scene tree and call open():
+## A ready-made "Report a bug" form. It takes a picture of the game before it opens and shows it. It is
+## only sent when the player ticks it. Put it anywhere in the scene tree and call open():
 ##
 ##   var form := BlaziumBugForm.new()
 ##   add_child(form)
@@ -175,8 +175,9 @@ func _build(picture: Image) -> void:
 		preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		preview.custom_minimum_size = Vector2(0, 140)
+		preview.modulate.a = 0.25
 		column.add_child(preview)
-		_picture = _check(picture_text, true)
+		_picture = _check(picture_text, false)
 		_picture.toggled.connect(func(on: bool) -> void: preview.modulate.a = 1.0 if on else 0.25)
 		column.add_child(_picture)
 	else:

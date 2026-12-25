@@ -100,7 +100,7 @@ for line in games.splitlines():
 assert "func merge_status() -> Dictionary:" in games
 ms = games.split("func merge_status", 1)[1].split("func _tick_playtime", 1)[0]
 assert '"/runtime/games/" + game_uid.uri_encode() + "/auth/merge-status"' in ms
-assert '"Authorization: Bearer " + jwt' in ms
+assert 'var token := jwt' in ms and '"Authorization: Bearer " + token' in ms
 
 # request_scoped_token prefers the login jwt over the Steam session and the web play token.
 rst = games.split("func request_scoped_token", 1)[1].split("func forget_scoped_tokens", 1)[0]

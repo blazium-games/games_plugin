@@ -3,6 +3,7 @@ extends SceneTree
 ## Feeds lobby server messages to BlaziumLobby and checks which signal each one reaches.
 ## Run from a project that has addons/blazium_games: blazium --headless --script tests/lobby_routing_test.gd
 
+const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
 var failures := 0
 var seen: Array = []
 
@@ -89,11 +90,11 @@ func _init() -> void:
 	_check(lobby.current_lobby_id() == "" and not lobby._auth_ok, "forget_session clears the lobby")
 
 	# Analytics: consent gates device_uid; after consent it is stable per install, and signed-in mode queues until login.
-	var games := BlaziumGames.new()
+	var games := GamesScript.new()
 	root.add_child(games)
 	games.set_consent(true)
 	var a: String = games.device_uid()
-	var again := BlaziumGames.new()
+	var again := GamesScript.new()
 	root.add_child(again)
 	_check(a.length() == 32 and again.device_uid() == a, "device_uid is stable")
 	games.event_flush_seconds = 0.0

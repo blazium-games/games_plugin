@@ -6,6 +6,15 @@ Godot 4.3+ addon for [Blazium Games](https://blazium.games), a game publishing p
 
 Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id. Works on stock Godot 4.3 and newer, as well as Blazium Engine.
 
+Blazium Engine 0.9 and newer has a native class with the name `BlaziumGames`, and a script may not use the name of a native class. When the plugin is enabled there, it turns the first line of `blazium_games.gd` into a comment and prints a message. Commit that change. The node, its signals and its functions stay the same, so `$BlaziumGames` works on every engine. When the project goes back to Godot, the plugin restores the line. If you copied the addon and did not enable the plugin, change the first line to `#class_name BlaziumGames` yourself.
+
+On Blazium Engine 0.9 and newer, the plain name `BlaziumGames` in your code means the native class. To name the type of the addon's node on every engine, load it by path:
+
+```gdscript
+const Games := preload("res://addons/blazium_games/blazium_games.gd")
+@onready var games: Games = $BlaziumGames
+```
+
 `server_progress` is the only progress call that uses `await`. Every other call returns through a signal (and `request_scoped_token`, `request_chat_token`, and `merge_status` use `await`). `socket_item`, `unsocket_item`, `set_item_stats`, and `use_item` fail on a player session.
 
 The long guide is [Engines](https://docs.blazium.games/docs/engines).
@@ -18,6 +27,7 @@ Custom, built-in, and launch events share one persistent disk queue under `user:
 - **Blazium Engine delegation:** when running on Blazium Engine with its built-in `Analytics` module enabled, the plugin automatically delegates analytics calls to the `Analytics` singleton so events are never sent twice.
 - **Durable delivery:** events are written to disk first with a stable 32-hex `event_id` and `partial: true`, survive process restarts and account switches, and flush every 30 seconds, at 50 queued events, on pause, and on quit (using `fetch(..., { keepalive: true })` / `sendBeacon` on Web hide/unload). Each request is capped at 100 events and 256 KiB (48 KiB through the Web play bridge). The local queue retains up to 5 MiB for 7 days and evicts free events before sessions and purchases when full. Retries follow `Retry-After` and exponential backoff with jitter, keeping events on 429/5xx/network failures and dropping only rows the service explicitly rejected.
 - **Consent & privacy:** call `set_consent(bool)` or `set_consent({"crashes": ..., "errors": ..., "performance": ..., "usage": ...})`. Choices are saved under `user://`. When `require_analytics_consent` (or `blazium/analytics/require_user_consent`) is enabled, nothing is stored or sent before a choice is made. No install ID file (`user://blazium_device.cfg`) is created before usage consent. Declining usage consent, calling `reset_install_id()`, or calling `delete_my_data()` immediately deletes the local queue, install ID file, and local analytics state.
+- **Launches that count for the store:** the [launch health](https://docs.blazium.games/docs/crash-reporting#launches-that-count-for-the-store) on a store page counts signed-in players only. Set `anonymous_analytics = false`, sign the player in before `start_session()`, and send `boot_ok` (`auto_manage_sessions` does it, or call `record_standard_batch(build_id, ["boot_ok"])`). When the player has agreed with `set_consent`, their launch events carry a short-lived `events` token that proves the sign-in. The token is never written to disk. Everyone else's events are sent as before, and so are events kept from an earlier run or an earlier sign-in. In a browser, in a debug build and with the Blazium Engine's own `Analytics`, no token is sent yet.
 - **Sessions & device stats:** call `start_session()` / `end_session()` (or set `auto_manage_sessions = true`). If a prior run ended without closing, the next `start_session()` emits the previous session's `session_end` using its last known timestamp. Pauses longer than 30 minutes roll over into a new session on resume. Per-level attempts, session count, and total playtime are tracked locally.
 - **Typed helpers:**
   - `track(event_name, fields, opts)`
@@ -42,6 +52,19 @@ $BlaziumGames.level_complete("forest_1", 1250)
 $BlaziumGames.currency_earned("gold", 100, "reward", "chest")
 $BlaziumGames.flush_events()
 ```
+
+## Script errors and unclean exits
+
+Turn on `blazium/errors/report` in the project settings, or set `report_errors = true` before the node enters the tree. It is off by default.
+
+- **Script errors** (Godot 4.5 and newer): the file, line, function, call stack and scene. An error in every frame is one entry with a count.
+  - **Debug exports** report every script error, such as a wrong index or a call on `null`.
+  - **Release exports** report `push_error()` and errors the engine prints while a script runs. The engine leaves out the checks for the other script errors there, so they cannot be counted. Turn on `debug/settings/gdscript/always_track_call_stacks`, because without it release exports have no call stack and the entry is dropped.
+- **Unclean exits** (every version): a run that crashed, was ended from outside or lost power is counted at the next start, with its last scene and build. There is no stack.
+- **Not captured:** the stack of a native crash.
+- **Consent:** script errors follow `errors`, unclean exits follow `crashes`. The text of an error is sent only after the player accepted `errors` with `set_consent()`. A no deletes what waits on the device for that choice.
+- **Sending:** once a minute to `POST /api/v1/public/errors`. A batch keeps its id until the service answered, also after a restart, so it counts once.
+- It does nothing in the editor, in the browser player (the page asks the player itself), and with the script error collection of Blazium Engine.
 
 ## Scripted API
 
@@ -73,7 +96,7 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 - `bug_report_incomplete(part, reason)` means the `screenshot` or the start of the `log` was left out. The rest is still sent. A picture must be a PNG, JPEG or WebP in the user folder: up to 32 MiB for a signed-in player, 2 MiB for a guest or in the browser.
 - When the service cannot be reached, the report waits in `user://blazium_bug_reports` and `bug_report_saved(report_id)` fires instead of `bug_report_failed`. It holds up to five reports for seven days and sends them at the next start, sign-in or successful report. A player's report is only sent for that player, and the service keeps one ticket however often it is tried. `clear_saved_bug_reports()` deletes them. In the browser nothing is kept.
 
-`BlaziumBugForm` is a ready-made form. It takes a picture before it opens, shows it, and lets the player leave it out. Technical details are only sent when the player ticks them.
+`BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
 ```gdscript
 var form := BlaziumBugForm.new()
