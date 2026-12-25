@@ -23,6 +23,8 @@ var port := 0
 class LocalGames:
 	extends GamesScript
 	var api_base := "http://127.0.0.1:9"
+	func _init() -> void:
+		auto_refresh_config = false
 	func _api() -> String:
 		return api_base
 
