@@ -8,6 +8,7 @@ const SAPI_CHANNEL_SETTING := "blazium/sapi/channel"
 const ANALYTICS_CONSENT_SETTING := "blazium/analytics/require_user_consent"
 const ANALYTICS_AUTO_SESSIONS_SETTING := "blazium/analytics/auto_sessions"
 const ERRORS_SETTING := "blazium/errors/report"
+const CONFIG_AUTO_REFRESH_SETTING := "blazium/config/auto_refresh"
 
 const GAMES_SCRIPT := "res://addons/blazium_games/blazium_games.gd"
 const CLASS_LINE := "class_name BlaziumGames"
@@ -113,6 +114,13 @@ func _enter_tree() -> void:
 	ProjectSettings.set_initial_value(ANALYTICS_AUTO_SESSIONS_SETTING, false)
 	ProjectSettings.add_property_info({
 		"name": ANALYTICS_AUTO_SESSIONS_SETTING,
+		"type": TYPE_BOOL,
+	})
+	if not ProjectSettings.has_setting(CONFIG_AUTO_REFRESH_SETTING):
+		ProjectSettings.set_setting(CONFIG_AUTO_REFRESH_SETTING, true)
+	ProjectSettings.set_initial_value(CONFIG_AUTO_REFRESH_SETTING, true)
+	ProjectSettings.add_property_info({
+		"name": CONFIG_AUTO_REFRESH_SETTING,
 		"type": TYPE_BOOL,
 	})
 
