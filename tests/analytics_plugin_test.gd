@@ -22,6 +22,10 @@ class LocalGames extends GamesScript:
 	var mock_bridge_calls: Array = []
 	var mock_bridge_reply := {"ok": false, "error": {"code": "AUTH_REQUIRED", "message": "Sign in to use online features", "retryable": false}}
 
+	# These tests run in an editor build but check what a player's game sends.
+	func _init() -> void:
+		test_events_in_editor = false
+
 	func _api() -> String:
 		return api_base
 
