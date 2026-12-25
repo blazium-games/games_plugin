@@ -160,6 +160,9 @@ var _config_refresh_accum := 0.0
 var _global_fields := {}
 var _config_version := ""
 var _test_version := ""
+var _experiment_id := ""
+var _experiment_variant := ""
+var _experiments := {}
 var _session_active := false
 var _session_build_id := ""
 var _session_start_msec := 0
@@ -1436,6 +1439,7 @@ func set_consent(consent: Variant) -> Dictionary:
 	if eng != null and eng.has_method("set_consent"):
 		eng.call("set_consent", bool(updated.get("usage", false)))
 	if not bool(updated.get("usage", false)):
+		_forget_experiments()
 		_purge_local_analytics_data()
 	_apply_error_consent()
 	consent_changed.emit(updated)
@@ -1512,6 +1516,7 @@ func delete_my_data() -> Dictionary:
 	_analytics.set_consent(false)
 	if eng != null and eng.has_method("set_consent"):
 		eng.call("set_consent", false)
+	_forget_experiments()
 	_purge_local_analytics_data()
 	_apply_error_consent()
 	_launch.session = LaunchQueue.new_id()
@@ -1572,6 +1577,8 @@ func _ensure_remote_config_loaded() -> void:
 		var cached_ver := _remote_config.get_version()
 		if cached_ver != "" and _config_version == "":
 			_config_version = cached_ver
+		if _experiments.is_empty() and _can_attach_experiments():
+			_take_experiments()
 
 func _tick_remote_config(delta: float) -> void:
 	if not auto_refresh_config or config_refresh_seconds <= 0.0 or not _valid_uid(game_uid):
@@ -1655,11 +1662,20 @@ func refresh_config(explicit_build_id: String = "") -> void:
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
 		if typeof(parsed) != TYPE_DICTIONARY:
 			return
+		if rollout_key != "" and rollout_key != _config_rollout_key():
+			# The player said no while this answer was on its way. It can hold values of a test.
+			refresh_config.call_deferred(explicit_build_id)
+			return
 		var reply_etag := RemoteConfigHelper.extract_header(reply_headers, "etag")
-		var changed := _remote_config.apply_response(parsed, reply_etag)
+		var allow_exp := rollout_key != "" and not anonymous_analytics and has_consent("usage") and _analytics.can_create_install_id()
+		var changed := _remote_config.apply_response(parsed, reply_etag, allow_exp)
 		var ver := _remote_config.get_version()
 		if ver != "":
 			_config_version = ver
+		if allow_exp:
+			_take_experiments()
+		else:
+			_clear_active_experiments()
 		if changed:
 			config_updated.emit(_remote_config.get_all(), _remote_config.get_version())
 	)
@@ -1704,7 +1720,54 @@ func has_config_key(key: String) -> bool:
 func clear_config_cache() -> bool:
 	_ensure_remote_config_loaded()
 	_config_version = ""
+	_clear_active_experiments()
 	return _remote_config.clear_cache()
+
+func _take_experiments() -> void:
+	_clear_test_version()
+	_experiment_id = _remote_config.get_experiment_id()
+	_experiment_variant = _remote_config.get_experiment_variant()
+	_experiments = _remote_config.get_experiments()
+	if _test_version == "" and _experiment_id != "" and _experiment_variant != "":
+		_test_version = "%s:%s" % [_experiment_id, _experiment_variant]
+
+## Removes the version that came from a test. One that the game set itself stays.
+func _clear_test_version() -> void:
+	if _experiment_id != "" and _test_version == "%s:%s" % [_experiment_id, _experiment_variant]:
+		_test_version = ""
+
+## A player who says no to analytics gets the normal values again, not those of a test.
+func _forget_experiments() -> void:
+	_ensure_remote_config_loaded()
+	var had := not _remote_config.get_experiments().is_empty()
+	_clear_active_experiments()
+	if had:
+		_config_version = ""
+		_remote_config.clear_cache()
+		refresh_config()
+
+func _clear_active_experiments() -> void:
+	_clear_test_version()
+	_experiment_id = ""
+	_experiment_variant = ""
+	_experiments = {}
+	_remote_config.clear_experiments()
+
+func _can_attach_experiments() -> bool:
+	return not anonymous_analytics and has_consent("usage") and _analytics.can_create_install_id()
+
+func get_experiment_variant(experiment_id: String = "") -> String:
+	if not _can_attach_experiments():
+		return ""
+	var target := experiment_id.strip_edges()
+	if target != "":
+		return str(_experiments.get(target, ""))
+	return _experiment_variant
+
+func get_active_experiments() -> Dictionary:
+	if not _can_attach_experiments():
+		return {}
+	return _experiments.duplicate(true)
 
 func get_session_id() -> String:
 	if is_using_engine_analytics():
@@ -1964,6 +2027,9 @@ func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -
 				merged["config_version"] = _config_version
 			if _test_version != "":
 				merged["test_version"] = _test_version
+			if _can_attach_experiments() and _experiment_id != "" and _experiment_variant != "":
+				merged["experiment_id"] = _experiment_id
+				merged["experiment_variant"] = _experiment_variant
 			eng.call("track", clean_name, AnalyticsHelper.sanitize_properties(merged))
 		return
 	var resolved_build := resolve_build_id(explicit_build)
@@ -1981,6 +2047,12 @@ func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -
 		_config_version,
 		_test_version
 	)
+	if not anon and _can_attach_experiments():
+		if _experiment_id != "" and _experiment_variant != "":
+			row["experiment_id"] = _experiment_id
+			row["experiment_variant"] = _experiment_variant
+		if not _experiments.is_empty():
+			row["experiments"] = _experiments.duplicate(true)
 	if not _open_launch_queue() or not _launch.append([row], OS.get_name() == "Web"):
 		progress_failed.emit("Could not save analytics event on this device")
 		return
@@ -2608,6 +2680,12 @@ func _flush_web_keepalive() -> bool:
 	var hints := _analytics.envelope_hints(analytics_test_mode)
 	if _config_version != "":
 		hints["config_version"] = _config_version
+	if _can_attach_experiments():
+		if _experiment_id != "" and _experiment_variant != "":
+			hints["experiment_id"] = _experiment_id
+			hints["experiment_variant"] = _experiment_variant
+		if not _experiments.is_empty():
+			hints["experiments"] = _experiments.duplicate(true)
 	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT)
 	if snapshot.is_empty():
 		return false
@@ -2648,6 +2726,12 @@ func flush_standard_events(keepalive: bool = false) -> void:
 	var hints := _analytics.envelope_hints(analytics_test_mode)
 	if _config_version != "":
 		hints["config_version"] = _config_version
+	if _can_attach_experiments():
+		if _experiment_id != "" and _experiment_variant != "":
+			hints["experiment_id"] = _experiment_id
+			hints["experiment_variant"] = _experiment_variant
+		if not _experiments.is_empty():
+			hints["experiments"] = _experiments.duplicate(true)
 	var owner := [_login_gen, session_epoch, game_uid, _launch]
 	var token := ""
 	if _may_count_launches():

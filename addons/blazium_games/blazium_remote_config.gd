@@ -14,6 +14,9 @@ var _version := ""
 var _etag := ""
 var _channel := "stable"
 var _values := {}
+var _experiment_id := ""
+var _experiment_variant := ""
+var _experiments := {}
 var _updated_at := 0
 
 func open_cache(game_uid: String) -> bool:
@@ -30,6 +33,9 @@ func open_cache(game_uid: String) -> bool:
 	_etag = ""
 	_channel = "stable"
 	_values = {}
+	_experiment_id = ""
+	_experiment_variant = ""
+	_experiments = {}
 	_updated_at = 0
 	if not FileAccess.file_exists(_path):
 		return true
@@ -53,6 +59,12 @@ func open_cache(game_uid: String) -> bool:
 	if _channel == "":
 		_channel = "stable"
 	_values = vals.duplicate(true)
+	# The server answers 304 when nothing changed, so the names of the tests are kept here.
+	var tests = parsed.get("experiments", {})
+	if typeof(tests) == TYPE_DICTIONARY and not tests.is_empty():
+		_experiments = tests.duplicate(true)
+		_experiment_id = str(parsed.get("experiment_id", ""))
+		_experiment_variant = str(_experiments.get(_experiment_id, ""))
 	_updated_at = int(parsed.get("updated_at", 0))
 	return true
 
@@ -66,6 +78,9 @@ func _save_cache() -> bool:
 		"values": _values,
 		"updated_at": _updated_at,
 	}
+	if not _experiments.is_empty():
+		payload["experiment_id"] = _experiment_id
+		payload["experiments"] = _experiments
 	var encoded := JSON.stringify(payload)
 	if encoded.to_utf8_buffer().size() > MAX_CACHE_BYTES:
 		return false
@@ -87,6 +102,9 @@ func clear_cache() -> bool:
 	_etag = ""
 	_channel = "stable"
 	_values = {}
+	_experiment_id = ""
+	_experiment_variant = ""
+	_experiments = {}
 	_updated_at = 0
 	if _path == "":
 		return true
@@ -103,6 +121,23 @@ func get_channel() -> String:
 
 func get_all() -> Dictionary:
 	return _values.duplicate(true)
+
+func clear_experiments() -> void:
+	_experiment_id = ""
+	_experiment_variant = ""
+	_experiments = {}
+
+func get_experiment_id() -> String:
+	return _experiment_id
+
+func get_experiment_variant(experiment_id: String = "") -> String:
+	var target := experiment_id.strip_edges()
+	if target != "":
+		return str(_experiments.get(target, ""))
+	return _experiment_variant
+
+func get_experiments() -> Dictionary:
+	return _experiments.duplicate(true)
 
 func has_key(key: String) -> bool:
 	return _values.has(key)
@@ -160,8 +195,10 @@ func get_json(key: String, default_value: Variant = {}) -> Variant:
 	return default_value
 
 ## Applies a decoded HTTP 200 payload from GET /api/v1/public/config and persists
-## the new snapshot to disk. Returns true when values or version changed.
-func apply_response(body: Dictionary, etag: String = "") -> bool:
+## the new snapshot to disk. Experiment assignments are accepted only when
+## allow_experiments is true (analytics consent granted). Returns true when
+## values, version, or experiment assignments changed.
+func apply_response(body: Dictionary, etag: String = "", allow_experiments: bool = false) -> bool:
 	var data: Dictionary = body
 	if typeof(body.get("data", null)) == TYPE_DICTIONARY:
 		data = body["data"]
@@ -174,12 +211,51 @@ func apply_response(body: Dictionary, etag: String = "") -> bool:
 	if next_channel == "":
 		next_channel = "stable"
 	var next_etag := etag.strip_edges()
+	var next_exp_id := ""
+	var next_exp_var := ""
+	var next_exps := {}
+	if allow_experiments:
+		var raw_exps = data.get("experiments", null)
+		if typeof(raw_exps) == TYPE_ARRAY:
+			for item in raw_exps:
+				if next_exps.size() >= 5:
+					break
+				if typeof(item) == TYPE_DICTIONARY:
+					var eid := str(item.get("experiment_id", "")).strip_edges()
+					var evar := str(item.get("experiment_variant", "")).strip_edges()
+					if eid != "" and evar != "":
+						next_exps[eid] = evar
+		elif typeof(raw_exps) == TYPE_DICTIONARY:
+			for k in raw_exps.keys():
+				if next_exps.size() >= 5:
+					break
+				var eid := str(k).strip_edges()
+				var evar := str(raw_exps[k]).strip_edges()
+				if eid != "" and evar != "":
+					next_exps[eid] = evar
+		next_exp_id = str(data.get("experiment_id", "")).strip_edges()
+		next_exp_var = str(data.get("experiment_variant", "")).strip_edges()
+		if next_exp_id != "" and next_exp_var != "" and not next_exps.has(next_exp_id) and next_exps.size() < 5:
+			next_exps[next_exp_id] = next_exp_var
+		if (next_exp_id == "" or next_exp_var == "") and not next_exps.is_empty():
+			var keys := next_exps.keys()
+			keys.sort()
+			next_exp_id = str(keys[0])
+			next_exp_var = str(next_exps[next_exp_id])
 	var prev_json := JSON.stringify(_values)
 	var next_json := JSON.stringify(next_values)
-	var changed := prev_json != next_json or _version != next_version
+	var changed := (
+		prev_json != next_json
+		or _version != next_version
+		or _experiment_id != next_exp_id
+		or _experiment_variant != next_exp_var
+	)
 	_values = next_values
 	_version = next_version
 	_channel = next_channel
+	_experiment_id = next_exp_id
+	_experiment_variant = next_exp_var
+	_experiments = next_exps
 	if next_etag != "":
 		_etag = next_etag
 	_updated_at = int(Time.get_unix_time_from_system())

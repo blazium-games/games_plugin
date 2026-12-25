@@ -335,9 +335,10 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 	# launches under their original build until it is played again or expires.
 	var build := _web_build if web and _web_build != "" else str(rows[0]["build_id"])
 	var limit := max_bytes if max_bytes > 0 else (WEB_BATCH_LIMIT if web else BATCH_LIMIT)
-	var envelope := {"partial": true, "events": []}
+	# The service corrects the event times when this clock is wrong. A retry gets a new value.
+	var envelope := {"sent_at": now, "partial": true, "events": []}
 	for k in envelope_extra.keys():
-		if k != "partial" and k != "events":
+		if not k in ["sent_at", "partial", "events"]:
 			envelope[k] = envelope_extra[k]
 	var size := JSON.stringify(envelope).to_utf8_buffer().size()
 	var batch: Array = []
