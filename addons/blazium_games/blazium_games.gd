@@ -18,6 +18,10 @@ signal steam_signed_in(steam_id: String, token: String)
 signal steam_sign_in_failed(message: String)
 signal bug_reported(bug_uid: String)
 signal bug_report_failed(message: String)
+## A part of a bug report was left out ("screenshot" or "log"). The report itself is still sent.
+signal bug_report_incomplete(part: String, reason: String)
+## The service could not be reached, so the report waits on this device. bug_reported follows once it is sent.
+signal bug_report_saved(report_id: String)
 signal bug_notices_ready(body: Dictionary)
 signal bug_notices_failed(message: String)
 signal ownership_ready(body: Dictionary)
@@ -147,6 +151,7 @@ const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
 const RemoteConfigHelper = preload("res://addons/blazium_games/blazium_remote_config.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
+var _launch_token_retry := 0
 var _analytics := AnalyticsHelper.new()
 var _remote_config := RemoteConfigHelper.new()
 var _config_http: HTTPRequest
@@ -197,6 +202,9 @@ func _ready() -> void:
 	if ProjectSettings.has_setting("blazium/config/auto_refresh"):
 		auto_refresh_config = bool(ProjectSettings.get_setting("blazium/config/auto_refresh", true))
 	_forget_legacy_session_file()
+	logged_in.connect(func(_jwt: String) -> void: send_saved_bug_reports())
+	steam_signed_in.connect(func(_id: String, _token: String) -> void: send_saved_bug_reports())
+	send_saved_bug_reports.call_deferred()
 	_install_web_lifecycle_hooks()
 	if not report_errors:
 		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
@@ -583,6 +591,7 @@ func _new_login_session() -> void:
 	_launch_http = null
 	_launch = LaunchQueue.new()
 	_launch.session = prev_session
+	_launch_token_retry = 0
 	_login_gen += 1
 	_refreshing = false
 	_refresh_clock = 0.0
@@ -863,60 +872,227 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 	)
 	http.request(_api() + "/steam/" + game_uid.uri_encode() + "/auth", ["Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"ticket": hex}))
 
-## Files an in-game bug. Uses the Steam session when one is stored, otherwise the Blazium login.
+## Files an in-game bug. Uses the Steam session when one is stored, then the Blazium login, and sends a
+## guest report when nobody is signed in (that needs a build ID the service knows). Empty fields are
+## filled in for the game. A report the service could not take is kept and sent again later.
 func report_bug(message: String, client_version: String = "", os_name: String = "", arch: String = "", log_text: String = "", screenshot_path: String = "", build_id: String = "") -> void:
-	if OS.get_name() == "Web":
-		var res: Dictionary = await _bridge_call("bugs.report", {"message": message, "log": log_text, "client_version": client_version, "engine": "godot", "build_id": build_id})
+	var web := OS.get_name() == "Web"
+	var token := steam_token if steam_token != "" else jwt
+	var build := resolve_build_id(build_id)
+	if message.strip_edges() == "":
+		bug_report_failed.emit("Write a message before sending the report")
+		return
+	if not web and not _valid_uid(game_uid):
+		bug_report_failed.emit("Set blazium/game/game_uid before reporting a bug")
+		return
+	if not web and token == "" and build == "":
+		bug_report_failed.emit("Set a build ID or sign in before reporting a bug")
+		return
+	var fields := {
+		"message": message,
+		"client_version": client_version if client_version != "" else str(ProjectSettings.get_setting("application/config/version", "")),
+		"os": os_name if os_name != "" else OS.get_name(),
+		"arch": arch if arch != "" else Engine.get_architecture_name(),
+		"build_id": build,
+		"log": _bug_log(log_text),
+	}
+	var shot := {}
+	if screenshot_path != "":
+		shot = _read_screenshot(screenshot_path, MAX_SCREENSHOT_BYTES if token != "" and not web else MAX_PUBLIC_SCREENSHOT_BYTES)
+		if str(shot["error"]) != "":
+			bug_report_incomplete.emit("screenshot", str(shot["error"]))
+			shot = {}
+	if web:
+		var params := {"message": message, "log": fields["log"], "client_version": fields["client_version"], "engine": "godot", "build_id": build}
+		# The same text sent again after an error keeps its id, so the developer gets one ticket.
+		if _web_bug.get("message", "") != message:
+			_web_bug = {"message": message, "id": LaunchQueue.new_id()}
+		var key := str(_web_bug["id"])
+		params["report_id"] = key
+		if not shot.is_empty():
+			params["screenshot"] = "data:image/%s;base64,%s" % [shot["type"], Marshalls.raw_to_base64(shot["bytes"])]
+		var res: Dictionary = await _bridge_call("bugs.report", params)
 		if not bool(res.get("ok", false)):
 			bug_report_failed.emit(_bridge_error(res, "Bug report failed"))
 		else:
+			if _web_bug.get("id", "") == key:
+				_web_bug = {}
 			bug_reported.emit(str(_bridge_data(res).get("bug_uid", "")))
 		return
-	var steam := steam_token != ""
-	var token := steam_token if steam else jwt
-	var login := "" if steam else token
-	if token == "" or not _valid_uid(game_uid):
-		bug_report_failed.emit("Sign in before reporting a bug")
+	_send_bug(LaunchQueue.new_id(), _bug_owner(), fields, shot, false)
+
+## Sends the reports that could not be sent before. It runs by itself when the game starts, after a
+## sign-in and after a report that went through. A player's report is only sent for that player.
+func send_saved_bug_reports() -> void:
+	if OS.get_name() == "Web" or not is_inside_tree() or not _valid_uid(game_uid):
 		return
-	var boundary := "blazium-%08x%08x" % [randi(), randi()]
-	var body := PackedByteArray()
-	_part(body, boundary, "message", message)
-	if client_version != "":
-		_part(body, boundary, "client_version", client_version)
-	if os_name != "":
-		_part(body, boundary, "os", os_name)
-	if arch != "":
-		_part(body, boundary, "arch", arch)
-	if build_id != "":
-		_part(body, boundary, "build_id", build_id)
-	if log_text != "":
-		_part(body, boundary, "log", _redact_log(log_text))
-	if screenshot_path != "":
-		var shot_error := _append_screenshot(body, boundary, screenshot_path)
-		if shot_error != "":
-			bug_report_failed.emit(shot_error)
-			return
-	body.append_array(("--%s--\r\n" % boundary).to_utf8_buffer())
-	var http := _add_request(steam)
-	if http == null:
-		return
-	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
-		_note_http(code, login)
-		var parsed := _data(raw)
-		if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY:
-			bug_report_failed.emit(_error_text(parsed, "Bug report failed"))
+	var owner := _bug_owner()
+	for key in _saved_bugs():
+		if is_instance_valid(_bug_sending.get(key)):
+			continue
+		var saved = JSON.parse_string(FileAccess.get_file_as_string(_bug_file(key)))
+		if typeof(saved) != TYPE_DICTIONARY or typeof(saved.get("fields")) != TYPE_DICTIONARY or Time.get_unix_time_from_system() - float(saved.get("time", 0)) > SAVED_BUG_SECONDS:
+			DirAccess.remove_absolute(_bug_file(key))
+			continue
+		if str(saved.get("game", "")) != game_uid or not str(saved.get("owner", "")) in ["", owner]:
+			continue
+		var shot := {}
+		if str(saved.get("screenshot", "")) != "":
+			shot = {"bytes": Marshalls.base64_to_raw(str(saved["screenshot"])), "type": str(saved.get("type", "png"))}
+		_send_bug(key, str(saved["owner"]), saved["fields"], shot, true)
+
+## Deletes the reports that wait on this device.
+func clear_saved_bug_reports() -> void:
+	for key in _saved_bugs():
+		DirAccess.remove_absolute(_bug_file(key))
+
+const SAVED_BUG_DIR := "user://blazium_bug_reports"
+const SAVED_BUG_LIMIT := 5
+const SAVED_BUG_SECONDS := 7 * 24 * 60 * 60
+const MAX_BUG_LOG_BYTES := 512 * 1024
+var _bug_sending := {}
+var _web_bug := {}
+## True while a bug report signal is about a report that had been waiting on this device.
+var bug_report_was_saved := false
+
+func _bug_file(key: String) -> String:
+	return SAVED_BUG_DIR + "/" + key + ".json"
+
+func _saved_bugs() -> Array:
+	var keys := []
+	if DirAccess.dir_exists_absolute(SAVED_BUG_DIR):
+		for name in DirAccess.get_files_at(SAVED_BUG_DIR):
+			if name.ends_with(".json") and LaunchQueue.valid_hex32(name.trim_suffix(".json")):
+				keys.append(name.trim_suffix(".json"))
+	return keys
+
+## Names the signed-in account without writing who it is to disk. "" is a guest.
+func _bug_owner() -> String:
+	if steam_token != "":
+		return ("steam:" + steam_id).sha256_text()
+	if jwt == "":
+		return ""
+	var parts := jwt.split(".")
+	var claims = null
+	if parts.size() == 3:
+		var payload := parts[1].replace("-", "+").replace("_", "/")
+		while payload.length() % 4 != 0:
+			payload += "="
+		claims = JSON.parse_string(Marshalls.base64_to_raw(payload).get_string_from_utf8())
+	var subject := str(claims.get("sub", "")) if typeof(claims) == TYPE_DICTIONARY else ""
+	return ("login:" + (subject if subject != "" else jwt)).sha256_text()
+
+## The service keeps 512 KiB. The end of a log is what explains a bug, so the start is cut.
+func _bug_log(text: String) -> String:
+	text = _redact_log(text)
+	var bytes := text.to_utf8_buffer()
+	if bytes.size() <= MAX_BUG_LOG_BYTES:
+		return text
+	bytes = bytes.slice(bytes.size() - MAX_BUG_LOG_BYTES)
+	var line := bytes.find(10)
+	bug_report_incomplete.emit("log", "Only the last 512 KiB of the log are sent")
+	return bytes.slice(line + 1).get_string_from_utf8() if line >= 0 else ""  # One endless line cannot be cut safely.
+
+func _save_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary) -> bool:
+	var keys := _saved_bugs()
+	if not key in keys and keys.size() >= SAVED_BUG_LIMIT:
+		return false
+	if DirAccess.make_dir_recursive_absolute(SAVED_BUG_DIR) != OK:
+		return false
+	var row := {"time": Time.get_unix_time_from_system(), "game": game_uid, "owner": owner, "fields": fields}
+	if not shot.is_empty():
+		if shot["bytes"].size() <= MAX_PUBLIC_SCREENSHOT_BYTES:
+			row["screenshot"] = Marshalls.raw_to_base64(shot["bytes"])
+			row["type"] = shot["type"]
 		else:
-			bug_reported.emit(str(parsed.get("bug_uid", "")))
-		http.queue_free()
-	, steam))
+			bug_report_incomplete.emit("screenshot", "A report that waits on this device keeps a screenshot of up to 2 MiB")
+	var file := FileAccess.open(_bug_file(key), FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(JSON.stringify(row))
+	file.flush()
+	var stored := file.get_error() == OK
+	file.close()
+	if not stored:
+		DirAccess.remove_absolute(_bug_file(key))
+	return stored
+
+func _send_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary, saved: bool) -> void:
+	# A signal handler can change the login. A player's report never goes out under another one.
+	if owner != "" and owner != _bug_owner():
+		_bug_answer(key, owner, fields, shot, saved, 0, null)
+		return
+	var steam := owner != "" and steam_token != ""
+	var token := "" if owner == "" else (steam_token if steam else jwt)
+	var login := "" if steam else token
+	var boundary := "blazium-" + LaunchQueue.new_id()
+	var body := PackedByteArray()
+	for name in ["message", "client_version", "os", "arch", "log"]:
+		if str(fields.get(name, "")) != "":
+			_part(body, boundary, name, str(fields[name]))
+	if not shot.is_empty():
+		body.append_array(("--%s\r\nContent-Disposition: form-data; name=\"screenshot\"; filename=\"screenshot.%s\"\r\nContent-Type: image/%s\r\n\r\n" % [boundary, shot["type"], shot["type"]]).to_utf8_buffer())
+		body.append_array(shot["bytes"])
+		body.append_array("\r\n".to_utf8_buffer())
+	body.append_array(("--%s--\r\n" % boundary).to_utf8_buffer())
 	var headers := PackedStringArray([
-		"Authorization: Bearer " + token,
 		"Content-Type: multipart/form-data; boundary=" + boundary,
 		"X-App-Id: " + game_uid,
+		"Idempotency-Key: " + key,
 	])
-	if build_id != "":
-		headers.append("X-Build-Id: " + build_id)
-	http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs", headers, HTTPClient.METHOD_POST, body)
+	if str(fields.get("build_id", "")) != "":
+		headers.append("X-Build-Id: " + str(fields["build_id"]))
+	var http := _add_request(steam)
+	if http == null:
+		_bug_answer(key, owner, fields, shot, saved, 0, null)
+		return
+	http.timeout = 120.0
+	# A game is usually paused while its bug form is open.
+	http.process_mode = Node.PROCESS_MODE_ALWAYS
+	_bug_sending[key] = http
+	var on_reply := func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
+		if token != "":
+			_note_http(code, login)
+		http.queue_free()
+		_bug_sending.erase(key)
+		_bug_answer(key, owner, fields, shot, saved, code if result == HTTPRequest.RESULT_SUCCESS else 0, _data(raw))
+	var err := OK
+	if token == "":
+		http.request_completed.connect(on_reply)
+		err = http.request_raw(_api() + "/public/bugs", headers, HTTPClient.METHOD_POST, body)
+	else:
+		headers.append("Authorization: Bearer " + token)
+		http.request_completed.connect(_bind_reply(http, on_reply, steam))
+		err = http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs", headers, HTTPClient.METHOD_POST, body)
+	if err != OK:
+		http.queue_free()
+		_bug_sending.erase(key)
+		_bug_answer(key, owner, fields, shot, saved, 0, null)
+
+func _bug_answer(key: String, owner: String, fields: Dictionary, shot: Dictionary, saved: bool, code: int, body: Variant) -> void:
+	bug_report_was_saved = saved
+	_emit_bug_answer(key, owner, fields, shot, saved, code, body)
+	bug_report_was_saved = false
+
+func _emit_bug_answer(key: String, owner: String, fields: Dictionary, shot: Dictionary, saved: bool, code: int, body: Variant) -> void:
+	if code >= 200 and code < 300 and typeof(body) == TYPE_DICTIONARY:
+		if saved:
+			DirAccess.remove_absolute(_bug_file(key))
+		bug_reported.emit(str(body.get("bug_uid", "")))
+		if not saved:
+			send_saved_bug_reports()
+		return
+	# No answer or a fault on the service: the same key makes a second try safe.
+	var later := code == 0 or code >= 500 or (code >= 200 and code < 300)
+	if saved:
+		if not later and code != 401 and code != 429:
+			DirAccess.remove_absolute(_bug_file(key))
+			bug_report_failed.emit(_error_text(body, "Bug report failed"))
+		return
+	if later and _save_bug(key, owner, fields, shot):
+		bug_report_saved.emit(key)
+		return
+	bug_report_failed.emit(_error_text(body, "Bug report failed"))
 
 func bug_notices() -> void:
 	if OS.get_name() == "Web":
@@ -963,34 +1139,37 @@ func _bug_notice(method: String, raw_body: String) -> void:
 	http.request(_api() + "/games/" + game_uid.uri_encode() + path, headers, verb, raw_body)
 
 const MAX_SCREENSHOT_BYTES := 32 * 1024 * 1024
+## The limit for a guest report and for the play page.
+const MAX_PUBLIC_SCREENSHOT_BYTES := 2 * 1024 * 1024
 
-func _append_screenshot(body: PackedByteArray, boundary: String, path: String) -> String:
-	var absolute := path
-	if path.begins_with("user://"):
-		absolute = ProjectSettings.globalize_path(path)
-	elif not path.is_absolute_path():
-		return "Screenshot must be inside the game user directory"
-	var root := OS.get_user_data_dir().simplify_path().trim_suffix("/").trim_suffix("\\")
-	absolute = absolute.simplify_path()
-	var root_cmp := root.to_lower()
-	var abs_cmp := absolute.to_lower()
-	if not abs_cmp.begins_with(root_cmp + "/") and not abs_cmp.begins_with(root_cmp + "\\") and abs_cmp != root_cmp:
-		return "Screenshot must be inside the game user directory"
-	if not FileAccess.file_exists(path):
-		return ""
+## Reads a picture from the game's user folder: {"bytes", "type", "error"}. error says why it cannot be sent.
+func _read_screenshot(path: String, most: int) -> Dictionary:
+	var out := {"bytes": PackedByteArray(), "type": "", "error": ""}
+	var root := OS.get_user_data_dir().simplify_path().trim_suffix("/").to_lower()
+	var absolute := ProjectSettings.globalize_path(path) if path.begins_with("user://") else path
+	if not absolute.is_absolute_path() or not absolute.simplify_path().to_lower().begins_with(root + "/"):
+		out["error"] = "The screenshot must be inside the game's user folder"
+		return out
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
-		return ""
-	if file.get_length() > MAX_SCREENSHOT_BYTES:
-		file.close()
-		return "Screenshot is larger than 32 MiB"
+		out["error"] = "The screenshot could not be read"
+		return out
+	if file.get_length() > most:
+		out["error"] = "The screenshot is larger than %d MiB" % (most / 1048576)
+		return out
 	var bytes := file.get_buffer(file.get_length())
-	file.close()
-	var name := path.get_file().replace("\"", "").replace("\r", "").replace("\n", "")
-	body.append_array(("--%s\r\nContent-Disposition: form-data; name=\"screenshot\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n" % [boundary, name]).to_utf8_buffer())
-	body.append_array(bytes)
-	body.append_array("\r\n".to_utf8_buffer())
-	return ""
+	var head := bytes.slice(0, 12).hex_encode()
+	if head.begins_with("89504e470d0a1a0a"):
+		out["type"] = "png"
+	elif head.begins_with("ffd8ff"):
+		out["type"] = "jpeg"
+	elif head.begins_with("52494646") and head.ends_with("57454250"):
+		out["type"] = "webp"
+	else:
+		out["error"] = "The screenshot is not a PNG, JPEG or WebP"
+		return out
+	out["bytes"] = bytes
+	return out
 
 func _redact_log(text: String) -> String:
 	var steam := RegEx.new()
@@ -2263,8 +2442,30 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 	if not _open_launch_queue() or not _launch.append(events, _is_web_platform()):
 		progress_failed.emit("Could not save the launch events on this device")
 		return
-	if _launch.ready() or analytics_test_mode:
+	# A saved launch cannot prove its player in the next run, so it does not wait.
+	var booted := events.any(func(row): return row["event"] == "boot_ok") and _may_count_launches()
+	if booted or _launch.ready() or analytics_test_mode:
 		flush_standard_events()
+
+## The store counts a launch when it comes with an "events" token. Only a signed-in player who agreed to
+## analytics gets one, and only for launch events of this sign-in. Everything else is sent without it.
+func _may_count_launches() -> bool:
+	return jwt != "" and OS.get_name() != "Web" and has_consent("usage") and not _analytics_anonymous() \
+			and _launch.has_fresh() and not analytics_test_mode and _is_player_build()
+
+func _is_player_build() -> bool:
+	return not OS.has_feature("editor") and not OS.is_debug_build()
+
+func _launch_token() -> String:
+	if Time.get_ticks_msec() < _launch_token_retry:
+		return ""
+	var gen := _login_gen
+	var reply := await request_scoped_token("events")
+	if bool(reply.get("ok", false)):
+		return str(reply["token"])
+	if gen == _login_gen:
+		_launch_token_retry = Time.get_ticks_msec() + 10 * 60 * 1000
+	return ""
 
 func _open_launch_queue() -> bool:
 	if _is_web_platform() and not _valid_uid(game_uid):
@@ -2276,6 +2477,7 @@ func _open_launch_queue() -> bool:
 	var partition := game_uid
 	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
 		_cancel_launch_request()
+	_launch.provable = jwt != "" and not _analytics_anonymous()
 	return _launch.open_queue(partition)
 
 func _current_launch_request(owner: Array) -> bool:
@@ -2446,11 +2648,20 @@ func flush_standard_events(keepalive: bool = false) -> void:
 	var hints := _analytics.envelope_hints(analytics_test_mode)
 	if _config_version != "":
 		hints["config_version"] = _config_version
-	var snapshot: Dictionary = _launch.snapshot(dev, web, hints)
+	var owner := [_login_gen, session_epoch, game_uid, _launch]
+	var token := ""
+	if _may_count_launches():
+		_launch.busy = true
+		token = await _launch_token()
+		owner[3].busy = false
+		if not _current_launch_request(owner):
+			return
+		if not _may_count_launches():
+			token = ""
+	var snapshot: Dictionary = _launch.snapshot(dev, web, hints, 0, token != "")
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
-	var owner := [_login_gen, session_epoch, game_uid, _launch]
 	if web and LaunchQueue.is_launch_only(batch) and _has_web_bridge() and _is_web_signed_in():
 		# Signed-in play-page launches can relay on the play origin; signed-out, embedded and
 		# shared plays get 403 from loadPlaySession, so fall through to /public/events.
@@ -2487,6 +2698,8 @@ func flush_standard_events(keepalive: bool = false) -> void:
 		_finish_launch_batch(batch, reply, retry_after)
 	)
 	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
+	if token != "":
+		headers.append("Authorization: Bearer " + token)
 	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:
 		http.queue_free()
 		_finish_launch_batch(batch, {})
@@ -2663,9 +2876,9 @@ func _part(body: PackedByteArray, boundary: String, name: String, value: String)
 ## origin that served it (POST /blazium/token), which proves the play session with its own cookie.
 func request_scoped_token(audience: String) -> Dictionary:
 	var want := audience.strip_edges().to_lower()
-	if want != "sapi" and want != "lobby" and want != "server":
-		return _token_failure("bad_audience", "audience must be sapi, lobby or server")
-	if OS.get_name() == "Web" and want == "server":
+	if want != "sapi" and want != "lobby" and want != "server" and want != "events":
+		return _token_failure("bad_audience", "audience must be sapi, lobby, server or events")
+	if OS.get_name() == "Web" and want in ["server", "events"]:
 		return _token_failure("bad_audience", "a browser game asks for sapi or lobby")
 	var held = _scoped_tokens.get(want, null)
 	if typeof(held) == TYPE_DICTIONARY and Time.get_ticks_msec() < int(held.get("until", 0)):
