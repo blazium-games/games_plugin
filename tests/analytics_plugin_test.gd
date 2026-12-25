@@ -357,6 +357,7 @@ func _test_free_game_no_signin_level_complete() -> void:
 		_check(str(hdrs.get("x-build-id", "")) == TEST_BUILD, "X-Build-Id header matches build")
 		var payload = JSON.parse_string(str(req["body"]))
 		_check(typeof(payload) == TYPE_DICTIONARY and bool(payload.get("partial", false)), "envelope sets partial=true")
+		_check(absf(float(payload.get("sent_at", 0)) - Time.get_unix_time_from_system()) < 60.0, "envelope says when it is sent")
 		_check(payload.has("editor") and payload.has("debug_build") and payload.has("editor_test"), "developer run markers attached")
 		var evs: Array = payload.get("events", [])
 		_check(evs.size() == 2 and evs[0]["event"] == "level_start" and evs[1]["event"] == "level_complete", "both level events present")
