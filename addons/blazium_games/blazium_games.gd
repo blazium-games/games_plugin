@@ -136,6 +136,9 @@ var report_errors := false
 var auto_manage_sessions := false
 ## When true, marks batches with editor_test = true, flushes immediately and prints rejection hints.
 var analytics_test_mode := false
+## In the editor, events go out at once as tests, and the Output panel says what the service thinks of each one.
+## A test never counts as a player. Set to false to send them like the events of a debug build.
+var test_events_in_editor := true
 ## When true and Blazium Engine's built-in Analytics singleton is active, delegate to it and never send twice.
 var prefer_engine_analytics := true
 ## Pause duration (seconds) after which resuming starts a new analytics session (30 minutes by default).
@@ -1845,7 +1848,7 @@ func start_session(explicit_build_id: String = "") -> String:
 		"anonymous": anon,
 	})
 	if _open_launch_queue() and _launch.append(rows, _is_web_platform()):
-		if _launch.ready() or analytics_test_mode:
+		if _launch.ready() or _testing_events():
 			flush_standard_events()
 	return sid
 
@@ -2056,7 +2059,7 @@ func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -
 	if not _open_launch_queue() or not _launch.append([row], OS.get_name() == "Web"):
 		progress_failed.emit("Could not save analytics event on this device")
 		return
-	if _launch.ready() or analytics_test_mode:
+	if _launch.ready() or _testing_events():
 		flush_standard_events()
 
 ## Records the start of a level and increments the local per-level attempt counter.
@@ -2516,7 +2519,7 @@ func record_standard_batch(build_id: String, event_names: Array, anonymous: bool
 		return
 	# A saved launch cannot prove its player in the next run, so it does not wait.
 	var booted := events.any(func(row): return row["event"] == "boot_ok") and _may_count_launches()
-	if booted or _launch.ready() or analytics_test_mode:
+	if booted or _launch.ready() or _testing_events():
 		flush_standard_events()
 
 ## The store counts a launch when it comes with an "events" token. Only a signed-in player who agreed to
@@ -2559,6 +2562,9 @@ func _current_launch_request(owner: Array) -> bool:
 		_cancel_launch_request()
 	return false
 
+func _testing_events() -> bool:
+	return analytics_test_mode or (test_events_in_editor and OS.has_feature("editor"))
+
 func _tick_launch_events() -> void:
 	if game_uid == "" or not has_consent("usage") or is_using_engine_analytics():
 		return
@@ -2577,12 +2583,19 @@ static func _parse_retry_after(headers: PackedStringArray) -> float:
 	return 0.0
 
 func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 0.0) -> void:
+	var testing := _testing_events()
 	if not _launch.acknowledge(batch, reply):
 		_launch.retry(retry_after)
 		progress_failed.emit("Analytics events are queued and will be retried")
 		return
 	var rejected: Array = reply["rejected"]
-	if not rejected.is_empty() and (analytics_test_mode or OS.is_debug_build()):
+	if testing:
+		for line in _test_lines(batch, reply):
+			if line.ends_with(": accepted."):
+				print(line)
+			else:
+				push_warning(line)
+	elif not rejected.is_empty() and OS.is_debug_build():
 		for bad in rejected:
 			var idx := int(bad.get("index", -1))
 			var ev_name := str(batch[idx].get("event", "")) if idx >= 0 and idx < batch.size() else ""
@@ -2596,6 +2609,32 @@ func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 
 		"rejected": rejected,
 	})
 	events_flushed.emit(accepted)
+
+# One line for each event of a test: accepted, accepted with a hint such as a misspelled field, or refused.
+static func _test_lines(batch: Array, reply: Dictionary) -> PackedStringArray:
+	var refused := {}
+	for bad in reply.get("rejected", []):
+		refused[int(bad.get("index", -1))] = str(bad.get("message", "The service refused it."))
+	var hints := {}
+	var results = reply.get("results")
+	if typeof(results) == TYPE_ARRAY:
+		for row in results:
+			if typeof(row) != TYPE_DICTIONARY or typeof(row.get("warnings")) != TYPE_ARRAY:
+				continue
+			for hint in row["warnings"]:
+				if typeof(hint) == TYPE_DICTIONARY and str(hint.get("message", "")) != "":
+					hints.get_or_add(int(row.get("index", -1)), []).append(str(hint["message"]))
+	var lines := PackedStringArray()
+	for i in batch.size():
+		var line := "[Blazium test] %s: " % str(batch[i].get("event", ""))
+		if refused.has(i):
+			line += "refused. " + refused[i]
+		elif hints.has(i):
+			line += "accepted, but " + " ".join(PackedStringArray(hints[i]))
+		else:
+			line += "accepted."
+		lines.append(line)
+	return lines
 
 func _is_web_platform() -> bool:
 	return OS.get_name() == "Web"
@@ -2677,7 +2716,7 @@ func _flush_web_keepalive() -> bool:
 	var bridge = Engine.get_singleton("JavaScriptBridge") if Engine.has_singleton("JavaScriptBridge") else null
 	if bridge == null:
 		return false
-	var hints := _analytics.envelope_hints(analytics_test_mode)
+	var hints := _analytics.envelope_hints(_testing_events())
 	if _config_version != "":
 		hints["config_version"] = _config_version
 	if _can_attach_experiments():
@@ -2723,7 +2762,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
 		return
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
-	var hints := _analytics.envelope_hints(analytics_test_mode)
+	var hints := _analytics.envelope_hints(_testing_events())
 	if _config_version != "":
 		hints["config_version"] = _config_version
 	if _can_attach_experiments():
@@ -2779,6 +2818,14 @@ func flush_standard_events(keepalive: bool = false) -> void:
 				reply = parser.data
 		elif result == HTTPRequest.RESULT_SUCCESS and (code == 429 or code == 503):
 			retry_after = _parse_retry_after(reply_headers)
+		if reply.is_empty() and _testing_events():
+			var why := "The service could not be reached."
+			if result == HTTPRequest.RESULT_SUCCESS:
+				why = "The service answered %d." % code
+				var refusal = JSON.parse_string(raw.get_string_from_utf8())
+				if typeof(refusal) == TYPE_DICTIONARY and typeof(refusal.get("error")) == TYPE_DICTIONARY and str(refusal["error"].get("message", "")) != "":
+					why = str(refusal["error"]["message"])
+			push_warning("[Blazium test] %s: not sent. %s" % [str(batch[0].get("event", "")), why])
 		_finish_launch_batch(batch, reply, retry_after)
 	)
 	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
