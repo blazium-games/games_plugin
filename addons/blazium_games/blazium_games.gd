@@ -209,6 +209,7 @@ func _ready() -> void:
 	var eng := _engine_analytics_singleton()
 	if eng != null and eng.has_signal("consent_changed"):
 		eng.connect("consent_changed", _on_engine_consent_changed)
+	_take_window_answer()
 	_follow_engine_no()
 	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
@@ -1594,7 +1595,28 @@ func _on_engine_consent_changed(_consent: Variant = null) -> void:
 	if _telling_engine:
 		return
 	_analytics.forget_newer_yes()
-	_follow_engine_no()
+	if not _take_window_answer():
+		_follow_engine_no()
+		return
+	_engine_no = _engine_no_categories()
+	var consent := get_consent()
+	if not bool(consent["usage"]):
+		_forget_experiments()
+		_purge_local_analytics_data()
+	_apply_error_consent()
+	_apply_metric_consent()
+	consent_changed.emit(consent)
+	if auto_manage_sessions and not _session_active and has_consent("usage") and not is_using_engine_analytics():
+		start_session()
+		_record_auto_boot_ok.call_deferred()
+
+## One answer for both: what the player chose in the consent window of Blazium Engine also counts here,
+## when its words name what this addon sends. The newest answer counts, from the window or set_consent().
+func _take_window_answer() -> bool:
+	var eng := _engine_analytics_singleton()
+	if eng == null or (eng.has_method("is_restricted_session") and bool(eng.call("is_restricted_session"))):
+		return false
+	return _analytics.take_window_answer()
 
 ## A new no in the engine deletes what waits here, like a no through set_consent().
 func _follow_engine_no() -> void:

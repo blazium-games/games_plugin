@@ -122,7 +122,11 @@ game/build_id="22222222-2222-4222-8222-222222222222"
 
     for required in (True, False):
         unasked = set() if required else ALL
-        play("no", required, [(True, [("window_no", set())]), (True, [("start", set())])])
+        rows = play("no", required, [(True, [("window_no", set())]), (True, [("start", set())])])
+        # An engine whose window names everything the addon sends. A yes there also starts the addon.
+        new_words = rows[0][0]["new_words"]
+        if new_words:
+            unasked = ALL
         play("yes_then_no", required, [(True, [("window_yes", unasked), ("window_no", set())]), (True, [("start", set())])])
         play("addon_yes_then_no", required, [(True, [("addon_yes", ALL), ("window_no", set())]), (True, [("start", set())])])
         # A yes through the addon is the newer answer, also after a restart. A second no counts again.
@@ -142,8 +146,11 @@ game/build_id="22222222-2222-4222-8222-222222222222"
         case = f"waiting_{'required' if required else 'not_required'}"
         check(not [row for row in got if row[0] == case], f"{case}: nothing arrived later")
         play("one_category", required, [(True, [("addon_yes", ALL), ("performance_no", {"event", "error"})]), (True, [("start", {"event", "error"})])])
-        # Unchanged: a no through the addon stays, and a yes in the window alone starts nothing new.
-        play("addon_no_then_yes", required, [(True, [("addon_no", set()), ("window_yes", set())])])
+        # The newest answer counts. In an engine with the old words, a yes in the window starts nothing new.
+        play("addon_no_then_yes", required, [(True, [("addon_no", set()), ("window_yes", ALL if new_words else set())]), (True, [("start", ALL if new_words else set()), ("addon_no", set())]), (True, [("start", set())])])
+        if new_words:
+            rows = play("window_yes", required, [(True, [("window_yes", ALL)]), (True, [("start", ALL), ("addon_no", set())]), (True, [("start", set())])])
+            check(rows[0][0]["consent"] == {"status": "set", "crashes": True, "errors": True, "performance": True, "usage": True}, f"one answer: {rows[0][0]['consent']}")
         # The engine sends the events here. The addon's own metrics and errors must stop too.
         play("engine_sends", required, [(True, [("addon_yes", {"metric", "error"}), ("window_no", set())]), (True, [("start", set())])], "engine")
     server.shutdown()

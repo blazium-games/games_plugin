@@ -71,6 +71,6 @@ func _ready() -> void:
 		var engine_state := {}
 		for category in ["crashes", "errors", "performance", "usage"]:
 			engine_state[category] = engine.get_category_consent(category)
-		print("STEP ", JSON.stringify({"tag": tag, "step": steps[i], "waiting": waiting, "left": _waiting(), "session": session != "", "consent": games.get_consent(), "engine": engine_state}))
+		print("STEP ", JSON.stringify({"tag": tag, "new_words": window.has_method("is_answer_outdated"), "step": steps[i], "waiting": waiting, "left": _waiting(), "session": session != "", "consent": games.get_consent(), "engine": engine_state}))
 	print("start ended")
 	get_tree().quit()
