@@ -11,6 +11,11 @@ const ERRORS_SETTING := "blazium/errors/report"
 const CONFIG_AUTO_REFRESH_SETTING := "blazium/config/auto_refresh"
 
 const GAMES_SCRIPT := "res://addons/blazium_games/blazium_games.gd"
+const ModKit := preload("res://addons/blazium_games/blazium_mod_kit.gd")
+const MOD_KIT_MENU := "Blazium Games: Save Mod Kit..."
+
+var _kit_dialog: EditorFileDialog
+
 const CLASS_LINE := "class_name BlaziumGames"
 const CLASS_LINE_OFF := "#class_name BlaziumGames"
 
@@ -124,5 +129,37 @@ func _enter_tree() -> void:
 		"type": TYPE_BOOL,
 	})
 
+	if not ProjectSettings.has_setting(ModKit.FILES_SETTING):
+		ProjectSettings.set_setting(ModKit.FILES_SETTING, PackedStringArray())
+	ProjectSettings.set_initial_value(ModKit.FILES_SETTING, PackedStringArray())
+	ProjectSettings.add_property_info({
+		"name": ModKit.FILES_SETTING,
+		"type": TYPE_PACKED_STRING_ARRAY,
+	})
+	add_tool_menu_item(MOD_KIT_MENU, _ask_mod_kit)
+
 func _exit_tree() -> void:
-	pass
+	remove_tool_menu_item(MOD_KIT_MENU)
+	if _kit_dialog != null:
+		_kit_dialog.queue_free()
+		_kit_dialog = null
+
+func _ask_mod_kit() -> void:
+	if _kit_dialog == null:
+		_kit_dialog = EditorFileDialog.new()
+		_kit_dialog.file_mode = EditorFileDialog.FILE_MODE_SAVE_FILE
+		_kit_dialog.access = EditorFileDialog.ACCESS_FILESYSTEM
+		_kit_dialog.add_filter("*.zip", "ZIP")
+		_kit_dialog.file_selected.connect(_write_mod_kit)
+		EditorInterface.get_base_control().add_child(_kit_dialog)
+	_kit_dialog.current_file = "mod-kit.zip"
+	_kit_dialog.popup_file_dialog()
+
+func _write_mod_kit(path: String) -> void:
+	var result: Dictionary = ModKit.write(path, ProjectSettings.get_setting(ModKit.FILES_SETTING, PackedStringArray()))
+	if not result["ok"]:
+		push_error("blazium_games: no mod kit was saved: %s." % result["error"])
+		return
+	print("blazium_games: saved the mod kit %s with %d files of the game." % [path, result["files"].size()])
+	for file in result["files"]:
+		print("  " + file)

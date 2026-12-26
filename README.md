@@ -130,6 +130,28 @@ form.open(blazium, "last checkpoint: bridge")
 
 Set `form_theme` for your own look. The texts go through `tr()`. It works with touch, mouse, keyboard and gamepad.
 
+## Mods
+
+`blazium_mods.gd` loads the mods that a player put into the `mods` folder of an exported desktop game, or that the Blazium launcher installed there. Nothing is loaded until your game calls it.
+
+**A mod can run code, and the engine has no sandbox for it.** It can do everything that your game can do on the computer of the player. Tell the player before you load mods, and do not load them in ranked play or in a game with anticheat.
+
+```gdscript
+var mods := preload("res://addons/blazium_games/blazium_mods.gd").new()
+
+func _ready() -> void:
+	if player_wants_mods:      # Your own setting.
+		mods.load_all()
+		mods.start(self)       # Adds res://mods/<id>/main.tscn of each mod.
+```
+
+- A mod is `<id>.pck` with all its files in `res://mods/<id>/`. An optional `mod.json` beside it has `id`, `name`, `version`, `requires` (mods that have to be there) and `after` (mods that have to be loaded before it, when they are there).
+- `mods.loaded`, `mods.skipped` (with a reason) and `mods.conflicts` (files that exist more than once, and whose file is used) are lists for your own mod screen.
+- A mod cannot replace a file of your game. Set `replace_files` to `true` before `load_all()` to allow it. Then a mod can replace your scripts as well.
+- In the editor nothing is found by itself. Give the folders to try it: `mods.load_all(["C:/try/mods"])`.
+
+**Mod kit:** **Project > Tools > Blazium Games: Save Mod Kit...** saves a ZIP file for your modders. It has a small project with an example mod, export presets, and a guide. List files or folders of your game that modders may use in the project setting `blazium/mods/kit_files`. They are copied into the kit as they are, so do not list anything secret. The editor prints each copied file.
+
 ## Platform
 
 - Docs: [docs.blazium.games](https://docs.blazium.games) and the map [llms.txt](https://docs.blazium.games/llms.txt)
