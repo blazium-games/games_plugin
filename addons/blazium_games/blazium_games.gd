@@ -915,6 +915,14 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 		"build_id": build,
 		"log": _bug_log(log_text),
 	}
+	# Only a player who agreed to usage events has a play session the developer may see.
+	if _bug_session_allowed() and LaunchQueue.valid_hex32(get_session_id()):
+		fields["session_id"] = get_session_id()
+	var owner := "" if web else _bug_owner()
+	# The same text sent again after an error keeps its id, so the developer gets one ticket.
+	if _bug_try.get("message", "") != message or _bug_try.get("owner", "") != owner:
+		_bug_try = {"message": message, "owner": owner, "id": LaunchQueue.new_id()}
+	var key := str(_bug_try["id"])
 	var shot := {}
 	if screenshot_path != "":
 		shot = _read_screenshot(screenshot_path, MAX_SCREENSHOT_BYTES if token != "" and not web else MAX_PUBLIC_SCREENSHOT_BYTES)
@@ -923,22 +931,26 @@ func report_bug(message: String, client_version: String = "", os_name: String = 
 			shot = {}
 	if web:
 		var params := {"message": message, "log": fields["log"], "client_version": fields["client_version"], "engine": "godot", "build_id": build}
-		# The same text sent again after an error keeps its id, so the developer gets one ticket.
-		if _web_bug.get("message", "") != message:
-			_web_bug = {"message": message, "id": LaunchQueue.new_id()}
-		var key := str(_web_bug["id"])
 		params["report_id"] = key
+		if fields.has("session_id"):
+			params["session_id"] = fields["session_id"]
 		if not shot.is_empty():
 			params["screenshot"] = "data:image/%s;base64,%s" % [shot["type"], Marshalls.raw_to_base64(shot["bytes"])]
 		var res: Dictionary = await _bridge_call("bugs.report", params)
 		if not bool(res.get("ok", false)):
 			bug_report_failed.emit(_bridge_error(res, "Bug report failed"))
 		else:
-			if _web_bug.get("id", "") == key:
-				_web_bug = {}
+			_bug_done(key)
 			bug_reported.emit(str(_bridge_data(res).get("bug_uid", "")))
 		return
-	_send_bug(LaunchQueue.new_id(), _bug_owner(), fields, shot, false)
+	_send_bug(key, owner, fields, shot, false)
+
+func _bug_done(key: String) -> void:
+	if _bug_try.get("id", "") == key:
+		_bug_try = {}
+
+func _bug_session_allowed() -> bool:
+	return is_consent_set() and has_consent("usage")
 
 ## Sends the reports that could not be sent before. It runs by itself when the game starts, after a
 ## sign-in and after a report that went through. A player's report is only sent for that player.
@@ -970,7 +982,8 @@ const SAVED_BUG_LIMIT := 5
 const SAVED_BUG_SECONDS := 7 * 24 * 60 * 60
 const MAX_BUG_LOG_BYTES := 512 * 1024
 var _bug_sending := {}
-var _web_bug := {}
+## The report that was tried last and is neither stored nor kept: its text, its sender and its id.
+var _bug_try := {}
 ## True while a bug report signal is about a report that had been waiting on this device.
 var bug_report_was_saved := false
 
@@ -1046,7 +1059,10 @@ func _send_bug(key: String, owner: String, fields: Dictionary, shot: Dictionary,
 	var login := "" if steam else token
 	var boundary := "blazium-" + LaunchQueue.new_id()
 	var body := PackedByteArray()
-	for name in ["message", "client_version", "os", "arch", "log"]:
+	for name in ["message", "client_version", "os", "arch", "log", "session_id"]:
+		# The player may have said no since the report was written.
+		if name == "session_id" and not _bug_session_allowed():
+			continue
 		if str(fields.get(name, "")) != "":
 			_part(body, boundary, name, str(fields[name]))
 	if not shot.is_empty():
@@ -1097,6 +1113,7 @@ func _emit_bug_answer(key: String, owner: String, fields: Dictionary, shot: Dict
 	if code >= 200 and code < 300 and typeof(body) == TYPE_DICTIONARY:
 		if saved:
 			DirAccess.remove_absolute(_bug_file(key))
+		_bug_done(key)
 		bug_reported.emit(str(body.get("bug_uid", "")))
 		if not saved:
 			send_saved_bug_reports()
@@ -1109,6 +1126,7 @@ func _emit_bug_answer(key: String, owner: String, fields: Dictionary, shot: Dict
 			bug_report_failed.emit(_error_text(body, "Bug report failed"))
 		return
 	if later and _save_bug(key, owner, fields, shot):
+		_bug_done(key)
 		bug_report_saved.emit(key)
 		return
 	bug_report_failed.emit(_error_text(body, "Bug report failed"))
