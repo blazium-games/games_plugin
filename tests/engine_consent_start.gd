@@ -24,7 +24,7 @@ func _waiting() -> Array:
 		if file.begins_with("blazium_launch_") or file in ["blazium_metrics.json", "blazium_device.cfg"]:
 			found.append(file)
 	var errors := FileAccess.get_file_as_string("user://blazium_errors.json") if FileAccess.file_exists("user://blazium_errors.json") else ""
-	if "\"entries\"" in errors:
+	if "\"errors\"" in errors:
 		found.append("blazium_errors.json")
 	if DirAccess.dir_exists_absolute("user://blazium_runs") and not DirAccess.get_files_at("user://blazium_runs").is_empty():
 		found.append("blazium_runs")
