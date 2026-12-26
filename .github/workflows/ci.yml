@@ -102,6 +102,8 @@ jobs:
         run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
       - name: Warning when the player was not asked
         run: python3 tests/consent_warning_test.py "$RUNNER_TEMP/$GODOT"
+      - name: Tests in the engine, without a way to the internet
+        run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$RUNNER_TEMP/$GODOT"
 
   blazium-engine:
     name: Consent window of Blazium Engine
