@@ -4,7 +4,7 @@ extends RefCounted
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.7.3"
+const SDK_VERSION := "godot-plugin/1.8.0"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800
@@ -12,6 +12,9 @@ const MAX_EVENT_BYTES := 4096
 
 ## Blazium Engine keeps the answer of its own consent window here.
 const ENGINE_CONSENT_FILE := "user://telemetry_consent.json"
+## The first words of that window that name everything this addon sends. The engine writes down which
+## words the player answered. An answer to older words does not start the addon.
+const ENGINE_WINDOW_TEXT := 2
 const CONSENT_CATEGORIES := ["crashes", "errors", "performance", "usage"]
 const VALID_ERROR_SEVERITIES := ["debug", "info", "warning", "error", "critical"]
 
@@ -27,6 +30,8 @@ var _consent := {
 ## and the time of the engine's file at that moment. A later answer there changes the file.
 var _newer_yes: Array = []
 var _newer_yes_stamp := 0
+## How often the player had answered in the window when the answer here was last changed. -1 is unknown.
+var _window_answers_seen := -1
 
 var _state_loaded := false
 var _sessions := 0
@@ -60,6 +65,7 @@ func load_consent() -> void:
 	var newer: Variant = cfg.get_value("engine", "newer_yes", [])
 	_newer_yes = newer if typeof(newer) == TYPE_ARRAY else []
 	_newer_yes_stamp = int(cfg.get_value("engine", "stamp", 0))
+	_window_answers_seen = int(cfg.get_value("engine", "window_answers", -1))
 
 func is_consent_set() -> bool:
 	load_consent()
@@ -102,6 +108,7 @@ func set_consent(choice: Variant) -> Dictionary:
 	else:
 		return get_consent()
 	_consent_set = true
+	_window_answers_seen = int(_engine_file().get("window_answers", 0))
 	_save_consent()
 	return get_consent()
 
@@ -113,7 +120,40 @@ func _save_consent() -> void:
 	if not _newer_yes.is_empty():
 		cfg.set_value("engine", "newer_yes", _newer_yes)
 		cfg.set_value("engine", "stamp", _newer_yes_stamp)
+	if _window_answers_seen >= 0:
+		cfg.set_value("engine", "window_answers", _window_answers_seen)
 	cfg.save(CONSENT_FILE)
+
+static func _engine_file() -> Dictionary:
+	if not FileAccess.file_exists(ENGINE_CONSENT_FILE):
+		return {}
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(ENGINE_CONSENT_FILE))
+	return parsed if typeof(parsed) == TYPE_DICTIONARY else {}
+
+## Makes the player's answer in the engine's window the answer of the addon, when it is newer than the
+## one here. Returns true when it did.
+func take_window_answer() -> bool:
+	load_consent()
+	var file := _engine_file()
+	var answers := int(file.get("window_answers", 0))
+	if answers <= 0 or answers == _window_answers_seen:
+		return false
+	if _consent_set and _window_answers_seen < 0:
+		# An addon before 1.8.0 saved the answer here, so nobody knows which one is newer.
+		_window_answers_seen = answers
+		_save_consent()
+		return false
+	var words: Variant = file.get("window_text")
+	if typeof(words) != TYPE_DICTIONARY:
+		return false
+	var choice := {}
+	for cat in CONSENT_CATEGORIES:
+		if int(words.get(cat, 0)) >= ENGINE_WINDOW_TEXT:
+			choice[cat] = str(file.get(cat, "")) == "accepted"
+	if choice.is_empty():
+		return false
+	set_consent(choice)
+	return true
 
 static func _engine_stamp() -> int:
 	return int(FileAccess.get_modified_time(ENGINE_CONSENT_FILE)) if FileAccess.file_exists(ENGINE_CONSENT_FILE) else 0
@@ -140,6 +180,7 @@ func reset_consent_file() -> void:
 	_consent_loaded = true
 	_consent_set = false
 	_newer_yes = []
+	_window_answers_seen = -1
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = false
 	if FileAccess.file_exists(CONSENT_FILE):
