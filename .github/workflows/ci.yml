@@ -100,3 +100,5 @@ jobs:
           unzip -q godot.zip
       - name: Metrics
         run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
+      - name: Warning when the player was not asked
+        run: python3 tests/consent_warning_test.py "$RUNNER_TEMP/$GODOT"
