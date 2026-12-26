@@ -243,6 +243,7 @@ func _main() -> void:
 	_port = _server.get_local_port()
 	await _test_consent_zero_files_before_choice()
 	await _test_consent_four_choices_and_decline_wipe()
+	_test_window_answer_is_shared()
 	await _test_free_game_no_signin_level_complete()
 	await _test_offline_restart_retry_and_dedup()
 	await _test_partial_rejection_and_concurrent_append()
@@ -299,6 +300,53 @@ func _test_consent_zero_files_before_choice() -> void:
 	_check(g.device_uid() == "", "device_uid still empty without explicit usage consent")
 	_check(not FileAccess.file_exists(GamesScript.DEVICE_FILE), "no blazium_device.cfg created without asking")
 	await _dispose(g)
+
+## What Blazium Engine writes down when the player answers in its window.
+func _write_window_answer(answers: int, state: String, words: int, usage: String = "") -> void:
+	var data := {"version": 1, "decided": true, "window_answers": answers, "window_text": {}}
+	for cat in AnalyticsHelper.CONSENT_CATEGORIES:
+		data[cat] = usage if cat == "usage" and usage != "" else state
+		data["window_text"][cat] = words
+	if answers == 0: # An older engine.
+		data.erase("window_answers")
+		data.erase("window_text")
+	var file := FileAccess.open(AnalyticsHelper.ENGINE_CONSENT_FILE, FileAccess.WRITE)
+	file.store_string(JSON.stringify(data))
+
+func _test_window_answer_is_shared() -> void:
+	print("-- one answer for the engine's window and the addon")
+	_clean_user_files()
+	var start := func() -> AnalyticsHelper: return AnalyticsHelper.new() # Reads the files like a new run.
+	_check(not start.call().take_window_answer(), "no file, no answer")
+	_write_window_answer(0, "accepted", 0)
+	_check(not start.call().take_window_answer() and not start.call().is_consent_set(), "a yes in an older engine starts nothing")
+	_write_window_answer(1, "accepted", 1)
+	_check(not start.call().take_window_answer() and not start.call().is_consent_set(), "a yes to older words starts nothing")
+	_write_window_answer(2, "accepted", 2)
+	_check(start.call().take_window_answer(), "a yes to the new words counts")
+	var next: AnalyticsHelper = start.call()
+	_check(next.can_create_install_id() and next.has_consent("crashes", true), "it counts after a restart, for every choice")
+	_check(not next.take_window_answer(), "the same answer is taken once")
+	next.set_consent(false)
+	next = start.call()
+	_check(not next.take_window_answer() and not next.has_consent("performance", false), "a later no through the addon stays")
+	_write_window_answer(3, "accepted", 2, "declined")
+	_check(next.take_window_answer() and next.has_consent("performance", true) and not next.has_consent("usage", false), "a newer answer in the window counts for each choice")
+	# An addon before 1.8.0 did not write down which answer was newer.
+	var old := ConfigFile.new()
+	old.set_value("consent", "set", true)
+	old.save(AnalyticsHelper.CONSENT_FILE)
+	next = start.call()
+	_check(not next.take_window_answer() and not next.has_consent("usage", false), "a no saved by an older addon stays")
+	_check(not start.call().take_window_answer(), "also after another restart")
+	_write_window_answer(4, "accepted", 2)
+	_check(start.call().take_window_answer(), "until the player answers in the window again")
+	var file := FileAccess.open(AnalyticsHelper.ENGINE_CONSENT_FILE, FileAccess.WRITE)
+	file.store_string("{ broken")
+	file.close()
+	_check(not start.call().take_window_answer(), "a broken file is no answer")
+	DirAccess.remove_absolute(AnalyticsHelper.ENGINE_CONSENT_FILE)
+	_clean_user_files()
 
 func _test_consent_four_choices_and_decline_wipe() -> void:
 	print("-- 4-choice consent persistence, decline wipe, reset_install_id and delete_my_data")
