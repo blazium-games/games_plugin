@@ -4,12 +4,14 @@ extends RefCounted
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.7.2"
+const SDK_VERSION := "godot-plugin/1.7.3"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800
 const MAX_EVENT_BYTES := 4096
 
+## Blazium Engine keeps the answer of its own consent window here.
+const ENGINE_CONSENT_FILE := "user://telemetry_consent.json"
 const CONSENT_CATEGORIES := ["crashes", "errors", "performance", "usage"]
 const VALID_ERROR_SEVERITIES := ["debug", "info", "warning", "error", "critical"]
 
@@ -21,6 +23,10 @@ var _consent := {
 	"performance": false,
 	"usage": false,
 }
+## Categories the player accepted through set_consent() after the last answer in the engine's window,
+## and the time of the engine's file at that moment. A later answer there changes the file.
+var _newer_yes: Array = []
+var _newer_yes_stamp := 0
 
 var _state_loaded := false
 var _sessions := 0
@@ -51,6 +57,9 @@ func load_consent() -> void:
 	_consent_set = true
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = bool(cfg.get_value("consent", cat, false))
+	var newer: Variant = cfg.get_value("engine", "newer_yes", [])
+	_newer_yes = newer if typeof(newer) == TYPE_ARRAY else []
+	_newer_yes_stamp = int(cfg.get_value("engine", "stamp", 0))
 
 func is_consent_set() -> bool:
 	load_consent()
@@ -93,16 +102,44 @@ func set_consent(choice: Variant) -> Dictionary:
 	else:
 		return get_consent()
 	_consent_set = true
+	_save_consent()
+	return get_consent()
+
+func _save_consent() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("consent", "set", true)
 	for cat in CONSENT_CATEGORIES:
 		cfg.set_value("consent", cat, bool(_consent[cat]))
+	if not _newer_yes.is_empty():
+		cfg.set_value("engine", "newer_yes", _newer_yes)
+		cfg.set_value("engine", "stamp", _newer_yes_stamp)
 	cfg.save(CONSENT_FILE)
-	return get_consent()
+
+static func _engine_stamp() -> int:
+	return int(FileAccess.get_modified_time(ENGINE_CONSENT_FILE)) if FileAccess.file_exists(ENGINE_CONSENT_FILE) else 0
+
+## True when the player said yes to this category through set_consent() after the engine's last answer.
+func is_yes_newer_than_engine(category: String) -> bool:
+	load_consent()
+	return _consent_set and bool(_consent.get(category, false)) and category in _newer_yes and _newer_yes_stamp == _engine_stamp()
+
+## Call it after the engine has saved what set_consent() told it.
+func mark_yes_newer_than_engine(categories: Array) -> void:
+	_newer_yes = categories
+	_newer_yes_stamp = _engine_stamp()
+	_save_consent()
+
+## The engine got an answer from somewhere else, so it is the newer one again.
+func forget_newer_yes() -> void:
+	load_consent()
+	if not _newer_yes.is_empty():
+		_newer_yes = []
+		_save_consent()
 
 func reset_consent_file() -> void:
 	_consent_loaded = true
 	_consent_set = false
+	_newer_yes = []
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = false
 	if FileAccess.file_exists(CONSENT_FILE):
