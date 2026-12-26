@@ -117,6 +117,8 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 - `bug_reported(bug_uid)` means the service stored it, `bug_report_failed(message)` means it did not.
 - `bug_report_incomplete(part, reason)` means the `screenshot` or the start of the `log` was left out. The rest is still sent. A picture must be a PNG, JPEG or WebP in the user folder: up to 32 MiB for a signed-in player, 2 MiB for a guest or in the browser.
 - When the service cannot be reached, the report waits in `user://blazium_bug_reports` and `bug_report_saved(report_id)` fires instead of `bug_report_failed`. It holds up to five reports for seven days and sends them at the next start, sign-in or successful report. A player's report is only sent for that player, and the service keeps one ticket however often it is tried. `clear_saved_bug_reports()` deletes them. In the browser nothing is kept.
+- After `bug_report_failed`, call `report_bug` again with the same text to try once more. From 1.8.1 on that is the same report, so it can never become two tickets.
+- If the player agreed to usage events with `set_consent()`, the report names the current play session (from 1.8.1 on). The ticket then links to the crashes of that session. Without that yes it is left out.
 
 `BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
