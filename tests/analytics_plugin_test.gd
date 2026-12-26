@@ -224,6 +224,13 @@ func _wait_frames(n: int = 6) -> void:
 		_poll_net()
 		await process_frame
 
+## A slow computer needs more frames than a fast one.
+func _wait_until(done: Callable) -> void:
+	for _i in 600:
+		if done.call():
+			return
+		await _wait_frames(1)
+
 func _init() -> void:
 	call_deferred("_main")
 
@@ -284,6 +291,8 @@ func _test_consent_zero_files_before_choice() -> void:
 	_check(not FileAccess.file_exists(AnalyticsHelper.CONSENT_FILE), "no blazium_consent.cfg before choice")
 	_check(not FileAccess.file_exists(AnalyticsHelper.STATE_FILE), "no blazium_analytics_state.cfg before consent")
 	_check(not FileAccess.file_exists(_queue_path()), "no queue file before consent")
+	# A connection has no text yet right after it opens, so nobody can tell what it asks for.
+	await _wait_until(func() -> bool: return _conns.all(func(c: Dictionary) -> bool: return not c["buf"].is_empty()))
 	_check(_sent_without_config().is_empty(), "zero HTTP traffic before consent, besides the game settings")
 	# Even when require_analytics_consent is false, device_uid file must never be created without explicit consent.
 	g.require_analytics_consent = false
@@ -411,7 +420,7 @@ func _test_offline_restart_retry_and_dedup() -> void:
 		_check(ids1 == expected_ids, "attempt 1 preserves exact persisted event_ids across restart")
 		# Respond 429 with Retry-After: 2
 		_reply_http(attempt1, 429, '{"error":"slow down"}', PackedStringArray(["Retry-After: 2"]))
-		await _wait_frames(10)
+		await _wait_until(func() -> bool: return not run2._launch.busy)
 		_check(run2._launch.pending.size() == 4, "429 retains all 4 events on disk")
 		_check(run2._launch.next_send >= Time.get_ticks_msec() + 1500, "Retry-After header honored in backoff")
 		# Simulate Retry-After elapsing and retry.

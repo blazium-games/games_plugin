@@ -19,6 +19,7 @@ for name in names:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         project = pathlib.Path(folder, "project")
         shutil.copytree(TESTS.parent / "addons", project / "addons")
+        shutil.copytree(TESTS.parent / "examples", project / "examples")
         shutil.copytree(TESTS, project / "tests", ignore=shutil.ignore_patterns("*.py", "__pycache__"))
         (project / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Addon tests"\n', encoding="utf-8")
         env = {**os.environ, **{key: folder for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA")}}
