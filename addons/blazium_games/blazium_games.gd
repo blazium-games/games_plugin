@@ -1458,7 +1458,7 @@ func set_consent(consent: Variant) -> Dictionary:
 		_telling_engine = false
 	if eng != null and typeof(consent) in [TYPE_BOOL, TYPE_DICTIONARY]:
 		_analytics.mark_yes_newer_than_engine(AnalyticsHelper.CONSENT_CATEGORIES.filter(func(cat: String) -> bool:
-			var answered := typeof(consent) == TYPE_BOOL or consent.has(cat)
+			var answered: bool = typeof(consent) == TYPE_BOOL or consent.has(cat)
 			return bool(updated[cat]) and (answered or cat in newer_yes)))
 		_engine_no = _engine_no_categories()
 	updated = get_consent()
