@@ -117,6 +117,7 @@ var _event_queue: Array = []
 var _event_flushing := false
 var _event_flush_accum := 0.0
 var _errors: Node
+var _metrics: Node
 var _signed_in_retry_request_id := ""
 var _signed_in_retry_count := 0
 var _device_uid := ""
@@ -151,6 +152,7 @@ var config_refresh_seconds := 300.0
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
 const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
+const MetricCollector = preload("res://addons/blazium_games/blazium_metrics.gd")
 const RemoteConfigHelper = preload("res://addons/blazium_games/blazium_remote_config.gd")
 var _launch := LaunchQueue.new()
 var _launch_http: HTTPRequest
@@ -216,6 +218,7 @@ func _ready() -> void:
 		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
 	if report_errors:
 		start_error_reports()
+	_metric_collector()
 	_ensure_remote_config_loaded()
 	if auto_refresh_config and _valid_uid(game_uid):
 		call_deferred("refresh_config")
@@ -1445,6 +1448,7 @@ func set_consent(consent: Variant) -> Dictionary:
 		_forget_experiments()
 		_purge_local_analytics_data()
 	_apply_error_consent()
+	_apply_metric_consent()
 	consent_changed.emit(updated)
 	return updated
 
@@ -1480,6 +1484,62 @@ func _apply_error_consent() -> void:
 		_errors.refresh_consent()
 	elif not has_consent("errors") or not has_consent("crashes"):
 		ErrorReporter.delete_files()
+
+## Adds to a number that only goes up, such as shots fired: count("shots", 1, "count", {"weapon": "bow"}).
+## Metrics are summed up on the device for 5 minutes and follow the "performance" consent.
+## Returns false when the value is not counted, for example without consent.
+func count(metric: String, value: float = 1.0, unit: String = "count", attributes: Dictionary = {}) -> bool:
+	return _add_metric(metric, "counter", value, unit, attributes)
+
+## Records a level that goes up and down, such as enemies alive.
+func gauge(metric: String, value: float, unit: String = "count", attributes: Dictionary = {}) -> bool:
+	return _add_metric(metric, "gauge", value, unit, attributes)
+
+## Records a value you want percentiles of, such as a loading time: distribution("load_time", 840, "ms").
+func distribution(metric: String, value: float, unit: String, attributes: Dictionary = {}) -> bool:
+	return _add_metric(metric, "distribution", value, unit, attributes)
+
+## Sets attributes that go with every metric from now on, for example {"difficulty": "hard"}.
+## Use a few fixed values and nothing about a person. {} removes them.
+func set_metric_attributes(attributes: Dictionary) -> bool:
+	var collector := _metric_collector()
+	return collector != null and collector.set_shared(attributes)
+
+## Sends the metrics now, without waiting for the end of the 5 minutes.
+func flush_metrics() -> void:
+	var collector := _metric_collector()
+	if collector != null:
+		collector.flush()
+
+func _add_metric(metric: String, type: String, value: float, unit: String, attributes: Dictionary) -> bool:
+	var collector := _metric_collector()
+	return collector != null and collector.add(metric, type, value, unit, attributes)
+
+## The one collector of the game, also when it has more than one node of this kind.
+func _metric_collector() -> Node:
+	if is_instance_valid(_metrics):
+		return _metrics
+	if not is_inside_tree() or not _valid_uid(game_uid):
+		return null
+	_metrics = get_tree().get_first_node_in_group("blazium_metrics")
+	if _metrics != null:
+		return _metrics
+	_metrics = MetricCollector.new()
+	_metrics.add_to_group("blazium_metrics")
+	_metrics.game_uid = game_uid
+	_metrics.build_id = resolve_build_id()
+	_metrics.api = _api()
+	_metrics.envelope = _analytics.envelope_hints(analytics_test_mode)
+	_metrics.allowed = has_consent
+	_metrics.install_id = func() -> String: return "" if anonymous_analytics or not has_consent("usage") else device_uid()
+	add_child(_metrics, false, Node.INTERNAL_MODE_BACK)
+	return _metrics
+
+func _apply_metric_consent() -> void:
+	if is_instance_valid(_metrics):
+		_metrics.refresh_consent()
+	elif not has_consent("performance"):
+		MetricCollector.delete_files()
 
 ## Returns {"status": "unset"|"set", "crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 func get_consent() -> Dictionary:
@@ -1522,6 +1582,7 @@ func delete_my_data() -> Dictionary:
 	_forget_experiments()
 	_purge_local_analytics_data()
 	_apply_error_consent()
+	_apply_metric_consent()
 	_launch.session = LaunchQueue.new_id()
 	var result := {
 		"ok": true,
