@@ -67,6 +67,25 @@ Turn on `blazium/errors/report` in the project settings, or set `report_errors =
 - **Sending:** once a minute to `POST /api/v1/public/errors`. A batch keeps its id until the service answered, also after a restart, so it counts once.
 - It does nothing in the editor, in the browser player (the page asks the player itself), and with the script error collection of Blazium Engine.
 
+## Custom metrics
+
+Measure numbers of your own, such as shots fired or loading time, and compare them between builds:
+
+```gdscript
+$BlaziumGames.set_metric_attributes({"difficulty": "hard"})
+$BlaziumGames.count("shots_fired", 1, "count", {"weapon": "bow"})
+$BlaziumGames.gauge("enemies_alive", 12)
+$BlaziumGames.distribution("level_load_time", 840, "ms")
+```
+
+- `count` adds up, `gauge` is a level that goes up and down, and `distribution` gives you percentiles. A metric keeps the kind and the unit it was first sent with.
+- Attributes are text, numbers, `true` or `false`, up to 8 for each metric. Use a few fixed values, and never a name, an email or an account ID.
+- The values are summed up on the device and sent every 5 minutes to `POST /api/v1/public/metrics`. What could not be sent waits in `user://blazium_metrics.json` for up to 7 days. `flush_metrics()` sends at once.
+- **Consent:** metrics follow `performance`. A no deletes what waits on the device. With `require_analytics_consent`, nothing is kept before the player answers.
+- **Devices:** the service compares two builds only when it knows of 20 devices in each. For that, set `anonymous_analytics = false`, and the random install ID goes along for players who accept `usage`. Without it you still see every value by build.
+- If your game knows that a child is playing, call `set_consent(false)`.
+- A call returns `false` when the value is not counted. The Output panel says why, once for each reason.
+
 ## Scripted API
 
 `BlaziumSapi.invoke(logic, args, opts)` calls `https://sapi.blazium.online/v1/{game_uid}/{logic}` (`call_logic` is kept as an alias). Results come on `call_completed` and `call_failed`. A signed-in call sends a short-lived token for this game that `BlaziumGames.request_scoped_token("sapi")` asked for; the login token and the Steam session are never sent. A native game asks games_service with its login, or with the Steam session for a Steam-only player. A browser game has no login, so it asks the play origin that served it with `POST /blazium/token`. A 429 or 503 is retried with the same `Idempotency-Key`, and a 401 asks for a fresh token once. Pass `{"anonymous": true}` for logic marked `auth = anonymous`.

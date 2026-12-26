@@ -76,3 +76,27 @@ jobs:
           if failed:
               sys.exit(1)
           PY
+
+  official-godot:
+    name: Metrics in the official Godot
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GODOT: Godot_v4.8-stable_linux.x86_64
+      # From SHA512-SUMS.txt of the 4.8-stable release.
+      GODOT_SHA512: 3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Godot and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/4.8-stable/${GODOT}.zip"
+          echo "${GODOT_SHA512}  godot.zip" | sha512sum -c -
+          unzip -q godot.zip
+      - name: Metrics
+        run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
