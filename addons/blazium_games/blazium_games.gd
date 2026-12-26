@@ -1550,6 +1550,18 @@ func get_consent() -> Dictionary:
 func has_consent(category: String = "usage") -> bool:
 	return _analytics.has_consent(category, require_analytics_consent)
 
+static var _asked_warning_shown := false
+
+## has_consent() for an event the game wants to send. While developing, it says once per run why nothing
+## is sent when the player was never asked. A no from the player and a released game stay silent.
+func _may_send(category: String = "usage") -> bool:
+	if has_consent(category):
+		return true
+	if not _asked_warning_shown and not is_consent_set() and (OS.is_debug_build() or analytics_test_mode):
+		_asked_warning_shown = true
+		push_warning("Blazium Games: this event was not sent, because the player was not asked for consent yet. See https://docs.blazium.games/docs/analytics/consent")
+	return false
+
 ## True once set_consent() has stored an explicit choice on this device.
 func is_consent_set() -> bool:
 	return _analytics.is_consent_set()
@@ -1857,7 +1869,7 @@ func _analytics_anonymous(opts: Dictionary = {}) -> bool:
 ## Starts a new analytics session. If the previous run closed unexpectedly without sending session_end,
 ## emits that previous session's session_end using its last known timestamp before starting the new one.
 func start_session(explicit_build_id: String = "") -> String:
-	if not has_consent("usage"):
+	if not _may_send():
 		return ""
 	if is_using_engine_analytics():
 		var eng := _engine_analytics_singleton()
@@ -2076,7 +2088,7 @@ func track(event_name: String, fields: Dictionary = {}, opts: Dictionary = {}) -
 		progress_failed.emit("Event name must be 1 to 128 characters and cannot be 'crash'. Set report_errors to true to report script errors and unclean exits.")
 		return
 	var consent_cat := str(opts.get("consent_category", "usage"))
-	if not has_consent(consent_cat):
+	if not _may_send(consent_cat):
 		return
 	var explicit_build := str(opts.get("build_id", ""))
 	if bool(opts.get("signed_in", use_signed_in_events)):
@@ -2130,7 +2142,7 @@ func level_start(level: String, extra: Dictionary = {}) -> void:
 	if lvl == "":
 		progress_failed.emit("level_start requires a non-empty level name")
 		return
-	if not has_consent("usage"):
+	if not _may_send():
 		return
 	var props := extra.duplicate()
 	props["level"] = lvl
@@ -2145,7 +2157,7 @@ func level_complete(level: String, score: Variant = null, extra: Dictionary = {}
 	if lvl == "":
 		progress_failed.emit("level_complete requires a non-empty level name")
 		return
-	if not has_consent("usage"):
+	if not _may_send():
 		return
 	var props := extra.duplicate()
 	props["level"] = lvl
@@ -2164,7 +2176,7 @@ func level_fail(level: String, score: Variant = null, reason: String = "", extra
 	if lvl == "":
 		progress_failed.emit("level_fail requires a non-empty level name")
 		return
-	if not has_consent("usage"):
+	if not _may_send():
 		return
 	var props := extra.duplicate()
 	props["level"] = lvl
@@ -2544,7 +2556,7 @@ func record_standard_events(build_id: String = "", _device: String = "", event_n
 ## Queues 1 to 100 standard launch milestones (session_start, boot_ok, first_input, session_end, quit)
 ## to the persistent disk queue. String entries use elapsed process time; Dictionaries can override ms or seconds.
 func record_standard_batch(build_id: String, event_names: Array, anonymous: bool = false) -> void:
-	if not has_consent("usage"):
+	if not _may_send():
 		return
 	if is_using_engine_analytics():
 		var eng := _engine_analytics_singleton()
