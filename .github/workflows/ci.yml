@@ -102,3 +102,27 @@ jobs:
         run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
       - name: Warning when the player was not asked
         run: python3 tests/consent_warning_test.py "$RUNNER_TEMP/$GODOT"
+
+  blazium-engine:
+    name: Consent window of Blazium Engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ENGINE: BlaziumEditor_v0.9.142_linux.x86_64
+      ENGINE_SHA256: e04078e548402284a2f90ac59e2936bf76c28e37b582687048284dd2a68e69d0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Blazium Engine and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o engine.zip "https://github.com/blazium-games/blazium/releases/download/v0.9.142/${ENGINE}.zip"
+          echo "${ENGINE_SHA256}  engine.zip" | sha256sum -c -
+          unzip -q engine.zip -d engine
+          chmod +x "$(find engine -type f -iname 'Blazium*' | head -1)"
+      - name: A no in the engine's window stops the addon
+        run: python3 tests/engine_consent_test.py "$(find "$RUNNER_TEMP/engine" -type f -iname 'Blazium*' | head -1)"

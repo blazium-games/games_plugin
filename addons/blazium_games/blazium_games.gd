@@ -206,6 +206,10 @@ func _ready() -> void:
 			require_analytics_consent = bool(ProjectSettings.get_setting("blazium/analytics/require_user_consent", false))
 		elif ProjectSettings.has_setting("application/analytics/require_user_consent"):
 			require_analytics_consent = bool(ProjectSettings.get_setting("application/analytics/require_user_consent", false))
+	var eng := _engine_analytics_singleton()
+	if eng != null and eng.has_signal("consent_changed"):
+		eng.connect("consent_changed", _on_engine_consent_changed)
+	_follow_engine_no()
 	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
 	if ProjectSettings.has_setting("blazium/config/auto_refresh"):
@@ -223,7 +227,7 @@ func _ready() -> void:
 	_ensure_remote_config_loaded()
 	if auto_refresh_config and _valid_uid(game_uid):
 		call_deferred("refresh_config")
-	if auto_manage_sessions and _analytics.has_consent("usage", require_analytics_consent) and not is_using_engine_analytics():
+	if auto_manage_sessions and has_consent("usage") and not is_using_engine_analytics():
 		start_session()
 		call_deferred("_record_auto_boot_ok")
 
@@ -335,6 +339,10 @@ func cancel_login() -> void:
 		_socket = null
 
 func _process(delta: float) -> void:
+	_engine_no_wait -= delta
+	if _engine_no_wait <= 0.0:
+		_engine_no_wait = 1.0
+		_follow_engine_no()
 	_tick_playtime(delta)
 	_tick_refresh(delta)
 	_tick_events(delta)
@@ -1441,10 +1449,19 @@ func resolve_build_id(explicit: String = "") -> String:
 ## {"crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 ## Declining "usage" immediately removes the local event queue, install ID file, and local analytics state.
 func set_consent(consent: Variant) -> Dictionary:
+	var newer_yes: Array = AnalyticsHelper.CONSENT_CATEGORIES.filter(_analytics.is_yes_newer_than_engine)
 	var updated := _analytics.set_consent(consent)
 	var eng := _engine_analytics_singleton()
 	if eng != null and eng.has_method("set_consent"):
+		_telling_engine = true
 		eng.call("set_consent", bool(updated.get("usage", false)))
+		_telling_engine = false
+	if eng != null and typeof(consent) in [TYPE_BOOL, TYPE_DICTIONARY]:
+		_analytics.mark_yes_newer_than_engine(AnalyticsHelper.CONSENT_CATEGORIES.filter(func(cat: String) -> bool:
+			var answered: bool = typeof(consent) == TYPE_BOOL or consent.has(cat)
+			return bool(updated[cat]) and (answered or cat in newer_yes)))
+		_engine_no = _engine_no_categories()
+	updated = get_consent()
 	if not bool(updated.get("usage", false)):
 		_forget_experiments()
 		_purge_local_analytics_data()
@@ -1543,11 +1560,60 @@ func _apply_metric_consent() -> void:
 		MetricCollector.delete_files()
 
 ## Returns {"status": "unset"|"set", "crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
+## A category is false when the player said no in the consent window of Blazium Engine.
 func get_consent() -> Dictionary:
-	return _analytics.get_consent()
+	var consent := _analytics.get_consent()
+	for cat in _engine_no_categories():
+		consent[cat] = false
+	return consent
+
+static var _telling_engine := false
+var _engine_no: Array = []
+var _engine_no_wait := 1.0
+
+## True when the player said no in Blazium Engine's own consent window, or the engine runs for a school
+## or a child. It counts whatever the project settings say, until the player says yes through set_consent().
+func _engine_says_no(category: String) -> bool:
+	var eng := _engine_analytics_singleton()
+	if eng == null:
+		return false
+	if eng.has_method("is_restricted_session") and bool(eng.call("is_restricted_session")):
+		return true
+	var answer := ""
+	if eng.has_method("get_category_consent"):
+		answer = str(eng.call("get_category_consent", category))
+	elif category == "usage" and eng.has_method("get_consent"):
+		answer = str(eng.call("get_consent"))
+	# set_consent() tells the engine about usage, so for usage the engine always has the newest answer.
+	return answer == "declined" and (category == "usage" or not _analytics.is_yes_newer_than_engine(category))
+
+func _engine_no_categories() -> Array:
+	return AnalyticsHelper.CONSENT_CATEGORIES.filter(_engine_says_no)
+
+func _on_engine_consent_changed(_consent: Variant = null) -> void:
+	if _telling_engine:
+		return
+	_analytics.forget_newer_yes()
+	_follow_engine_no()
+
+## A new no in the engine deletes what waits here, like a no through set_consent().
+func _follow_engine_no() -> void:
+	var before := _engine_no
+	_engine_no = _engine_no_categories()
+	if _engine_no.all(func(cat: String) -> bool: return cat in before):
+		return
+	if "usage" in _engine_no and not "usage" in before:
+		_forget_experiments()
+		_purge_local_analytics_data()
+	_apply_error_consent()
+	_apply_metric_consent()
+	consent_changed.emit(get_consent())
 
 ## True when consent allows the given category ("usage", "errors", "performance", "crashes").
 func has_consent(category: String = "usage") -> bool:
+	var cat := category.strip_edges().to_lower()
+	if _engine_says_no(cat if cat in AnalyticsHelper.CONSENT_CATEGORIES else "usage"):
+		return false
 	return _analytics.has_consent(category, require_analytics_consent)
 
 static var _asked_warning_shown := false
@@ -1557,7 +1623,7 @@ static var _asked_warning_shown := false
 func _may_send(category: String = "usage") -> bool:
 	if has_consent(category):
 		return true
-	if not _asked_warning_shown and not is_consent_set() and (OS.is_debug_build() or analytics_test_mode):
+	if not _asked_warning_shown and not is_consent_set() and _engine_no_categories().is_empty() and (OS.is_debug_build() or analytics_test_mode):
 		_asked_warning_shown = true
 		push_warning("Blazium Games: this event was not sent, because the player was not asked for consent yet. See https://docs.blazium.games/docs/analytics/consent")
 	return false
@@ -1591,7 +1657,10 @@ func delete_my_data() -> Dictionary:
 		eng.call("reset_install_id")
 	_analytics.set_consent(false)
 	if eng != null and eng.has_method("set_consent"):
+		_telling_engine = true
 		eng.call("set_consent", false)
+		_telling_engine = false
+		_engine_no = _engine_no_categories()
 	_forget_experiments()
 	_purge_local_analytics_data()
 	_apply_error_consent()
@@ -2533,6 +2602,8 @@ func _tick_events(delta: float) -> void:
 ## A random id for this install, kept in user://blazium_device.cfg, so analytics can count devices
 ## without knowing who plays. Never created on disk before explicit usage consent via set_consent().
 func device_uid() -> String:
+	if _engine_says_no("usage"):
+		return ""
 	if _device_uid != "":
 		return _device_uid
 	if not _analytics.can_create_install_id():
