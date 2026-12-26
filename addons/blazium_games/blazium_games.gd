@@ -126,6 +126,7 @@ var analytics_build_id: String = ""
 ## When true, no analytics files are created and no events are queued until set_consent() accepts usage.
 var require_analytics_consent := false
 ## When true (default), public analytics events omit device identifiers.
+## When false, they carry the random install ID after the player accepted usage, signed in or not.
 var anonymous_analytics := true
 ## When true, record_event/queue_event/track send through the signed-in /private/player/progress route.
 ## Default false routes through the persistent disk queue to /api/v1/public/events without sign-in.

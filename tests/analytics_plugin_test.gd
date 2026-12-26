@@ -375,7 +375,7 @@ func _test_free_game_no_signin_level_complete() -> void:
 		_check(props.get("difficulty") == "hard" and props.get("world") == "overworld", "global fields and extra fields merged")
 		_check(lc.get("config_version") == "cfg-42" and lc.get("test_version") == "shop_ab:v2", "config_version and test_version attached")
 		_check(Queue.valid_hex32(lc.get("event_id")) and Queue.valid_hex32(lc.get("session_id")) and lc.get("event_id") != lc.get("session_id"), "stable 32-hex event_id and session_id")
-		_check(bool(lc.get("anonymous", false)) and not lc.has("device_uid"), "anonymous by default without device_uid")
+		_check(bool(lc.get("anonymous", false)) and not lc.has("device_uid") and not lc.has("install_id"), "anonymous by default without an ID")
 		_reply_http(conn, 202, JSON.stringify({"ok": true, "count": 2, "inserted": 2, "rejected": []}))
 		await _wait_frames(10)
 		_check(recorded.size() == 1 and int(recorded[0]["count"]) == 2 and flushed == [2], "202 reply emits progress_recorded and events_flushed")
