@@ -81,10 +81,13 @@ analytics/require_user_consent={str(required).lower()}
 [blazium]
 game/game_uid="11111111-1111-4111-8111-111111111111"
 game/build_id="22222222-2222-4222-8222-222222222222"
-[editor_plugins]
-enabled=PackedStringArray("res://addons/blazium_games/plugin.cfg")
 """, encoding="utf-8")
-        subprocess.run([engine, "--headless", "--path", str(project), "--editor", "--quit"], timeout=180, env={**os.environ, "HOME": folder, "APPDATA": folder}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # What the plugin does in this engine when somebody turns it on, see class_name_test.gd.
+        main = project / "addons" / "blazium_games" / "blazium_games.gd"
+        code = main.read_text(encoding="utf-8")
+        assert code.startswith("class_name BlaziumGames\n")
+        main.write_text("#" + code, encoding="utf-8")
+        subprocess.run([engine, "--headless", "--path", str(project), "--import"], timeout=180, env={**os.environ, "HOME": folder, "APPDATA": folder}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         projects[required] = project
 
     def play(name, required, starts, sender="addon"):
@@ -99,8 +102,11 @@ enabled=PackedStringArray("res://addons/blazium_games/plugin.cfg")
                    "BLAZIUM_TEST_STEPS": ",".join(step for step, _ in steps), "BLAZIUM_TEST_SENDER": sender}
             for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"):
                 env[key] = str(home)
-            done = subprocess.run([engine, "--headless", "--path", str(projects[required])], env=env, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            text = done.stdout.decode("utf-8", "replace")
+            try:
+                output = subprocess.run([engine, "--headless", "--path", str(projects[required])], env=env, timeout=90, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+            except subprocess.TimeoutExpired as late:
+                output = late.stdout or b""
+            text = output.decode("utf-8", "replace")
             rows = [json.loads(line[5:]) for line in text.splitlines() if line.startswith("STEP ")]
             if "start ended" not in text or len(rows) != len(steps) or "SCRIPT ERROR" in text:
                 sys.exit(f"{case}, start {letter} failed\n{text}")
