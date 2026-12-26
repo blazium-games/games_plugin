@@ -71,10 +71,23 @@ func _initialize() -> void:
 	_check(file.get_length() <= Queue.BYTE_LIMIT, "5 MiB cap")
 	file.close()
 	_check(fresh.pending[0]["ms"] > 0 and fresh.pending.size() < 23500 and fresh.pending[-1]["ms"] == 23499, "oldest first")
+	var mixed := Queue.new()
+	mixed.path = "user://launch_queue_mixed.jsonl"
+	mixed.pending = [
+		{"event": "session_start", "build_id": "v1", "anonymous": true, "event_id": "a".repeat(32), "session_id": "d".repeat(32), "client_time": int(Time.get_unix_time_from_system())},
+		{"event": "session_start", "build_id": "v1", "anonymous": false, "event_id": "b".repeat(32), "session_id": "d".repeat(32), "client_time": int(Time.get_unix_time_from_system())},
+	]
+	var named: Array = mixed.snapshot("c".repeat(32))["events"]
+	_check(named[0].get("install_id") == "c".repeat(32) and not named[0].has("device_uid"), "a signed-out launch carries the install ID")
+	_check(named[1].get("device_uid") == "c".repeat(32) and not named[1].has("install_id"), "a signed-in launch carries the device")
+	_check(not mixed.pending[0].has("install_id") and not mixed.pending[1].has("device_uid"), "no ID in the saved queue")
+	mixed.busy = false
+	var bare: Array = mixed.snapshot("")["events"]
+	_check(not bare[0].has("install_id") and not bare[1].has("device_uid"), "no ID without one")
 	var web := fresh.snapshot("never-on-web", true)
 	var bridge := Queue.bridge_request(web["events"])
 	_check(bridge["launch_batch"] and bridge["partial"] and bridge["build_id"] == "v".repeat(64), "Web launch relay")
-	_check(bridge["events"][0]["anonymous"] and not bridge["events"][0].has("device_uid") and not fresh.pending[0]["anonymous"], "anonymous Web snapshot")
+	_check(bridge["events"][0]["anonymous"] and not bridge["events"][0].has("device_uid") and not bridge["events"][0].has("install_id") and not fresh.pending[0]["anonymous"], "anonymous Web snapshot")
 	_check(JSON.stringify(bridge).to_utf8_buffer().size() < 65536, "Web envelope limit")
 	fresh.retry()
 	var payload := fresh.snapshot("é".repeat(49000))

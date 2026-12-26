@@ -4,7 +4,7 @@ extends RefCounted
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.7.0"
+const SDK_VERSION := "godot-plugin/1.7.1"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800

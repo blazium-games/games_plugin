@@ -359,8 +359,9 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 		var copy: Dictionary = item.duplicate(true)
 		if web:
 			copy["anonymous"] = true
-		elif not bool(copy.get("anonymous", true)) and device != "":
-			copy["device_uid"] = device
+		elif device != "":
+			# The service keeps only a hash of either one, and a different hash for anonymous rows.
+			copy["install_id" if bool(copy.get("anonymous", true)) else "device_uid"] = device
 		var row_bytes := JSON.stringify(copy).to_utf8_buffer().size() + (1 if not batch.is_empty() else 0)
 		if size + row_bytes > limit:
 			break
