@@ -169,6 +169,31 @@ func _run_all() -> void:
 		_check(await _wait_req("/tokens", 300) == null, "no token is asked for")
 		await _dispose(g)
 
+	print("-- tokens for a dedicated server")
+	_clear_conns()
+	_clean_user_files()
+	g = _player("login-one")
+	for audience in ["server", "sapi"]:
+		var got: Array = []
+		for n in 2:
+			var ended := [false]
+			(func() -> void:
+				got.append(str((await g.request_scoped_token(audience)).get("token", "")))
+				ended[0] = true).call()
+			var request: Variant = await _wait_req("/tokens", 300)
+			if request != null:
+				_reply_http(request, 200, JSON.stringify({"ok": true, "token": "%s-%d" % [audience, n], "expires_in": 600}))
+			for _i in 120:
+				if ended[0]:
+					break
+				_poll_net()
+				await process_frame
+		if audience == "server":
+			_check(got == ["server-0", "server-1"], "a server accepts a token once, so the next one is new: %s" % [got])
+		else:
+			_check(got == ["sapi-0", "sapi-0"], "the others are reused: %s" % [got])
+	await _dispose(g)
+
 	print("-- a Web export")
 	_clear_conns()
 	_clean_user_files()

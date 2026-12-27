@@ -113,7 +113,7 @@ if reply.ok:
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
 
-A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. Never log or save one.
+A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. A `server` token is the exception: your dedicated server accepts it once, so each `request_scoped_token("server")` returns a new one (up to 1.12.1 the same one came back). Ask right before the player joins, at most 30 times a minute. Never log or save one.
 
 ## Player sign-in outside the launcher
 
@@ -136,7 +136,7 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 
 `BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
-The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last 64 KiB of the game's log when the project writes one, and the text that you give to `open()`. Do not log passwords or personal data. Up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
+The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last 64 KiB of the game's log when the project writes one, and the text that you give to `open()`. When you give a text, the checkbox shows `details_note_text`, which also names the note from the game. Do not log passwords or personal data. Up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
 
 ```gdscript
 var form := BlaziumBugForm.new()

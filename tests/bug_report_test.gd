@@ -232,6 +232,7 @@ func _form() -> void:
 		fields.append(line.get_slice(": ", 0))
 	_check(fields == ["scene", "time", "engine", "system", "window", "language"], "form: only these details are sent: %s" % [fields])
 	_check(fields.all(func(field: String) -> bool: return form._details.text.contains(field)), "form: the tick box names every detail")
+	_check(form._details.text == form.details_note_text and form.details_note_text.contains("a note from the game") and not form.details_text.contains("note"), "form: the tick box names the text of the game")
 	form._details.button_pressed = true
 	form._send.pressed.emit()
 	conn = await _wait_request("/bugs")

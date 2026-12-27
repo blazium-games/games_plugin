@@ -24,6 +24,8 @@ const MAX_LOG_TAIL := 64 * 1024
 @export var hint_text := "What happened, and what did you expect?"
 @export var picture_text := "Send this picture"
 @export var details_text := "Send technical details (scene, time, engine, system, window size, language, last log lines)"
+## Shown instead of details_text when open() gets a text of the game.
+@export var details_note_text := "Send technical details (scene, time, engine, system, window size, language, last log lines, and a note from the game)"
 @export var send_text := "Send"
 @export var cancel_text := "Cancel"
 @export var close_text := "Close"
@@ -182,7 +184,7 @@ func _build(picture: Image) -> void:
 		column.add_child(_picture)
 	else:
 		_picture = null
-	_details = _check(details_text, false)
+	_details = _check(details_note_text if _extra != "" else details_text, false)
 	column.add_child(_details)
 	_status = _label("")
 	outer.add_child(_status)
