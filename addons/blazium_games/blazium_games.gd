@@ -1516,7 +1516,7 @@ func _set_consent_from_window(choices: Dictionary) -> Dictionary:
 
 ## True when the player agreed to a record of each play session, in the consent window that names it.
 func is_play_session_agreed() -> bool:
-	return not _in_editor() and is_consent_set() and has_consent("usage") and _analytics.get_window_text("usage") >= AnalyticsHelper.WINDOW_TEXT
+	return not _in_editor() and is_consent_set() and has_consent("usage") and _analytics.get_window_text("usage") >= AnalyticsHelper.PLAY_SESSION_TEXT
 
 ## Which words the player answered in a category. 0 is an answer that came without a consent window.
 func get_consent_text_version(category: String) -> int:

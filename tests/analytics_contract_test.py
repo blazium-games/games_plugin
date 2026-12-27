@@ -107,12 +107,12 @@ for words in (
     "Choose what optional data this game may send to help improve stability and performance. You can change these choices anytime in Settings.",
     "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed.",
     "Send script error reports and recent scene context when an unhandled error occurs.",
-    "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns.",
+    "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session.",
     "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page.",
 ):
     assert f'"{words}"' in form, f"changed text in the consent window: {words}"
 # Nothing else may say that the player read these words.
-assert games.count("AnalyticsHelper.WINDOW_TEXT") == 2
+assert games.count("AnalyticsHelper.WINDOW_TEXT") == 1
 assert "_set_consent_from_window(" in form
 
 # ---- Blazium Engine Analytics singleton delegation ----

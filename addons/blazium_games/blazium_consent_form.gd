@@ -25,7 +25,7 @@ const AnalyticsHelper := preload("res://addons/blazium_games/blazium_analytics.g
 const TEXTS := {
 	"crashes": ["Crash reports", "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed."],
 	"errors": ["Script errors", "Send script error reports and recent scene context when an unhandled error occurs."],
-	"performance": ["Performance metrics", "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns."],
+	"performance": ["Performance metrics", "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session."],
 	"usage": ["Usage & launch health", "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page."],
 }
 
