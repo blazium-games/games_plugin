@@ -23,7 +23,7 @@ const MAX_LOG_TAIL := 64 * 1024
 @export var title_text := "Report a bug"
 @export var hint_text := "What happened, and what did you expect?"
 @export var picture_text := "Send this picture"
-@export var details_text := "Send technical details (scene, system, last log lines)"
+@export var details_text := "Send technical details (scene, time, engine, system, window size, language, last log lines)"
 @export var send_text := "Send"
 @export var cancel_text := "Cancel"
 @export var close_text := "Close"
@@ -301,16 +301,14 @@ func _on_failed(message: String) -> void:
 	_status.text = message
 	_send.grab_focus()
 
+## details_text names each of these, and so does the privacy policy. Change all of them together.
 func _technical_details() -> String:
 	var scene := get_tree().current_scene
 	var lines := PackedStringArray([
 		"scene: " + (scene.scene_file_path if scene != null else ""),
 		"time: " + Time.get_datetime_string_from_system(true) + "Z",
-		"running for: %d s" % (Time.get_ticks_msec() / 1000),
 		"engine: " + str(Engine.get_version_info().get("string", "")),
 		"system: %s %s" % [OS.get_name(), OS.get_version()],
-		"processor: " + OS.get_processor_name(),
-		"graphics: %s (%s)" % [RenderingServer.get_video_adapter_name(), RenderingServer.get_video_adapter_api_version()],
 		"window: %s" % [get_viewport().get_visible_rect().size],
 		"language: " + OS.get_locale(),
 	])

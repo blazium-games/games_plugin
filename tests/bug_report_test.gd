@@ -225,6 +225,13 @@ func _form() -> void:
 	await _until(func(): return not form._busy)
 	_check(form._status.text == form.account_text, "form: a new sign-in does not leave it waiting")
 	_respond(conn, 200, '{"data":{"bug_uid":"bug-8"}}')
+	var fields := []
+	for line in form._technical_details().split("\n"):
+		if line == "":
+			break
+		fields.append(line.get_slice(": ", 0))
+	_check(fields == ["scene", "time", "engine", "system", "window", "language"], "form: only these details are sent: %s" % [fields])
+	_check(fields.all(func(field: String) -> bool: return form._details.text.contains(field)), "form: the tick box names every detail")
 	form._details.button_pressed = true
 	form._send.pressed.emit()
 	conn = await _wait_request("/bugs")

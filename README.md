@@ -136,6 +136,8 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 
 `BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
+The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last 64 KiB of the game's log when the project writes one, and the text that you give to `open()`. Do not log passwords or personal data. Up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
+
 ```gdscript
 var form := BlaziumBugForm.new()
 add_child(form)
