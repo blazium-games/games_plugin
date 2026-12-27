@@ -44,6 +44,8 @@ var _logger: Object
 var _lock := Mutex.new()
 var _places := {}
 var _seen := {}
+## Every error since the start, for the play session.
+var total := 0
 var _scene := ""
 var _batches: Array = []
 var _http: HTTPRequest
@@ -119,6 +121,7 @@ func count_error(type: String, stack: Array, message: String = "") -> void:
 	var top: Dictionary = stack[0]
 	var key := "%s|%s|%s|%s" % [type, top.get("file", ""), top.get("line", 0), top.get("function", "")]
 	_lock.lock()
+	total += 1
 	if _places.has(key):
 		_places[key]["count"] = mini(int(_places[key]["count"]) + 1, 1000000)
 		_places[key]["time"] = int(Time.get_unix_time_from_system())

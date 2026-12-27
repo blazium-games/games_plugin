@@ -150,6 +150,9 @@ var auto_refresh_config := true
 ## Seconds between periodic remote config checks (minimum 30s; 0 disables periodic polling).
 var config_refresh_seconds := 300.0
 
+## A running play session says so this often, together with the next send. The service takes a session
+## for gone after 4 minutes without a word.
+const ALIVE_MSEC := 60000
 const LaunchQueue = preload("res://addons/blazium_games/standard_event_queue.gd")
 const AnalyticsHelper = preload("res://addons/blazium_games/blazium_analytics.gd")
 const ErrorReporter = preload("res://addons/blazium_games/blazium_errors.gd")
@@ -173,6 +176,11 @@ var _session_active := false
 var _session_build_id := ""
 var _session_start_msec := 0
 var _session_start_unix := 0
+## The player agreed to a record of this play session before it started, in words that named it.
+var _session_agreed := false
+var _session_errors_before := 0
+var _next_alive_msec := 0
+var _app_asleep := false
 var _session_last_touch_unix := 0
 var _session_paused_unix := 0
 var _session_touch_accum := 0.0
@@ -220,6 +228,14 @@ func _ready() -> void:
 	steam_signed_in.connect(func(_id: String, _token: String) -> void: send_saved_bug_reports())
 	send_saved_bug_reports.call_deferred()
 	_install_web_lifecycle_hooks()
+	# A paused game still runs, so its sign of life must not stop with _process().
+	var alive := Timer.new()
+	alive.process_mode = Node.PROCESS_MODE_ALWAYS
+	alive.autostart = true
+	alive.timeout.connect(func() -> void:
+		if _is_alive_due():
+			flush_standard_events())
+	add_child(alive, false, Node.INTERNAL_MODE_BACK)
 	if not report_errors:
 		report_errors = bool(ProjectSettings.get_setting("blazium/errors/report", false))
 	if report_errors:
@@ -1477,9 +1493,49 @@ func resolve_build_id(explicit: String = "") -> String:
 ## Accepts a bool (applies to all four categories) or a Dictionary with any of:
 ## {"crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 ## Declining "usage" immediately removes the local event queue, install ID file, and local analytics state.
+## Only BlaziumConsentForm and the window of Blazium Engine also name the record of each play session.
 func set_consent(consent: Variant) -> Dictionary:
+	return _set_consent(consent)
+
+## Not for games: only the consent window knows which words the player read.
+func _set_consent_from_window(choices: Dictionary) -> Dictionary:
+	var words := {}
+	for cat in choices:
+		words[cat] = AnalyticsHelper.WINDOW_TEXT
+	# The record starts with the yes to it, not before. So close the session that began without it.
+	var build := ""
+	if _session_active and not _session_agreed and bool(choices.get("usage", false)):
+		build = _session_build_id
+		end_session()
+	var updated := _set_consent(choices, words)
+	_start_session_after_yes(build)
+	return updated
+
+## True when the player agreed to a record of each play session, in the consent window that names it.
+func is_play_session_agreed() -> bool:
+	return not _in_editor() and is_consent_set() and has_consent("usage") and _analytics.get_window_text("usage") >= AnalyticsHelper.WINDOW_TEXT
+
+## Which words the player answered in a category. 0 is an answer that came without a consent window.
+func get_consent_text_version(category: String) -> int:
+	return _analytics.get_window_text(category)
+
+func _in_editor() -> bool:
+	return OS.has_feature("editor")
+
+func _start_session_after_yes(build: String = "") -> void:
+	if _session_active and not _session_agreed and is_play_session_agreed():
+		build = _session_build_id
+		end_session()
+	if _session_active or is_using_engine_analytics() or not has_consent("usage"):
+		return
+	if build != "" or auto_manage_sessions:
+		start_session(build)
+	if auto_manage_sessions:
+		_record_auto_boot_ok.call_deferred()
+
+func _set_consent(consent: Variant, window_text: Dictionary = {}) -> Dictionary:
 	var newer_yes: Array = AnalyticsHelper.CONSENT_CATEGORIES.filter(_analytics.is_yes_newer_than_engine)
-	var updated := _analytics.set_consent(consent)
+	var updated := _analytics.set_consent(consent, window_text)
 	var eng := _engine_analytics_singleton()
 	if eng != null and eng.has_method("set_consent"):
 		_telling_engine = true
@@ -1634,9 +1690,7 @@ func _on_engine_consent_changed(_consent: Variant = null) -> void:
 	_apply_error_consent()
 	_apply_metric_consent()
 	consent_changed.emit(consent)
-	if auto_manage_sessions and not _session_active and has_consent("usage") and not is_using_engine_analytics():
-		start_session()
-		_record_auto_boot_ok.call_deferred()
+	_start_session_after_yes()
 
 ## One answer for both: what the player chose in the consent window of Blazium Engine also counts here,
 ## when its words name what this addon sends. The newest answer counts, from the window or set_consent().
@@ -1684,6 +1738,7 @@ func is_consent_set() -> bool:
 
 func _purge_local_analytics_data() -> void:
 	_session_active = false
+	_session_agreed = false
 	_device_uid = ""
 	if FileAccess.file_exists(DEVICE_FILE):
 		DirAccess.remove_absolute(DEVICE_FILE)
@@ -2050,7 +2105,9 @@ func start_session(explicit_build_id: String = "") -> String:
 			"session_id": str(unclosed["session_id"]),
 			"client_time": int(unclosed["client_time"]),
 			"seconds": int(unclosed["seconds"]),
+			"ending": "recovered",
 			"anonymous": bool(unclosed["anonymous"]),
+			LaunchQueue.AGREED: bool(unclosed["agreed"]) and is_play_session_agreed(),
 		})
 	var sid := ""
 	if _is_web_platform():
@@ -2068,8 +2125,11 @@ func start_session(explicit_build_id: String = "") -> String:
 	_session_last_touch_unix = now_unix
 	_session_paused_unix = 0
 	_session_touch_accum = 0.0
+	_session_agreed = is_play_session_agreed()
+	_session_errors_before = _errors.total if is_instance_valid(_errors) else 0
+	_next_alive_msec = _session_start_msec + ALIVE_MSEC
 	var anon := _analytics_anonymous()
-	_analytics.mark_session_open(sid, resolved_build, now_unix, anon, can_persist)
+	_analytics.mark_session_open(sid, resolved_build, now_unix, anon, can_persist, _session_agreed)
 	rows.append({
 		"event": "session_start",
 		"build_id": resolved_build,
@@ -2119,6 +2179,22 @@ func end_session(reason: String = "") -> void:
 		if is_inside_tree():
 			flush_standard_events(reason == "quit" and _is_web_platform())
 
+## The player agreed, the session runs, and a minute has passed since the last sign of life. In a browser
+## there is no install ID, so there is no record.
+func _is_alive_due() -> bool:
+	return _session_active and _session_agreed and not _app_asleep and not anonymous_analytics and not _launch.busy \
+			and Time.get_ticks_msec() >= _next_alive_msec and Time.get_ticks_msec() >= _launch.next_send \
+			and not _is_web_platform() and not is_using_engine_analytics() and is_play_session_agreed()
+
+func _sign_of_life() -> Dictionary:
+	var fields := {}
+	var scene := get_tree().current_scene
+	if scene != null:
+		fields["scene"] = scene.scene_file_path if scene.scene_file_path != "" else str(scene.name)
+	if is_instance_valid(_errors) and has_consent("errors"):
+		fields["errors"] = _errors.total - _session_errors_before
+	return {"event": "session_alive", "session_id": _launch.session, "client_time": int(Time.get_unix_time_from_system()), "properties": fields}
+
 func _record_auto_boot_ok() -> void:
 	if _boot_ok_sent or not _session_active or not has_consent("usage") or is_using_engine_analytics():
 		return
@@ -2166,6 +2242,8 @@ func _handle_session_resume(now_unix: int) -> void:
 		start_session(prev_build)
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_APPLICATION_RESUMED:
+		_app_asleep = what == NOTIFICATION_APPLICATION_PAUSED
 	match what:
 		NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT:
 			if _session_active or not _launch.pending.is_empty():
@@ -2785,6 +2863,7 @@ func _open_launch_queue() -> bool:
 	if _launch.path != "" and _launch.path != "user://blazium_launch_%s.jsonl" % partition.sha256_text():
 		_cancel_launch_request()
 	_launch.provable = jwt != "" and not _analytics_anonymous()
+	_launch.agreed = _session_agreed and is_play_session_agreed()
 	return _launch.open_queue(partition)
 
 func _current_launch_request(owner: Array) -> bool:
@@ -2802,7 +2881,7 @@ func _tick_launch_events() -> void:
 		return
 	if _launch.path == "" and not _open_launch_queue():
 		return
-	if _launch.ready():
+	if _launch.ready() or _is_alive_due():
 		flush_standard_events()
 
 static func _parse_retry_after(headers: PackedStringArray) -> float:
@@ -2816,8 +2895,12 @@ static func _parse_retry_after(headers: PackedStringArray) -> float:
 
 func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 0.0) -> void:
 	var testing := _testing_events()
+	# The game hears about its events, not about the sign of life.
+	var rows := batch.filter(func(row: Dictionary) -> bool: return row.has("event_id"))
 	if not _launch.acknowledge(batch, reply):
 		_launch.retry(retry_after)
+		if rows.is_empty():
+			return
 		progress_failed.emit("Analytics events are queued and will be retried")
 		return
 	var rejected: Array = reply["rejected"]
@@ -2832,9 +2915,11 @@ func _finish_launch_batch(batch: Array, reply: Dictionary, retry_after: float = 
 			var idx := int(bad.get("index", -1))
 			var ev_name := str(batch[idx].get("event", "")) if idx >= 0 and idx < batch.size() else ""
 			push_warning("BlaziumGames analytics: event '%s' rejected (code %d): %s" % [ev_name, int(bad.get("code", 0)), str(bad.get("message", ""))])
-	var accepted := int(reply["count"])
+	if rows.is_empty():
+		return
+	var accepted := maxi(0, int(reply["count"]) - (batch.size() - rows.size()))
 	progress_recorded.emit({
-		"standard": LaunchQueue.is_launch_only(batch),
+		"standard": LaunchQueue.is_launch_only(rows),
 		"count": accepted,
 		"inserted": int(reply.get("inserted", accepted)),
 		"event": batch[0]["event"],
@@ -2957,7 +3042,7 @@ func _flush_web_keepalive() -> bool:
 			hints["experiment_variant"] = _experiment_variant
 		if not _experiments.is_empty():
 			hints["experiments"] = _experiments.duplicate(true)
-	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT)
+	var snapshot: Dictionary = _launch.snapshot("", true, hints, LaunchQueue.KEEPALIVE_BATCH_LIMIT, false, is_play_session_agreed())
 	if snapshot.is_empty():
 		return false
 	# Keep the batch persisted on disk until acknowledged; if the tab closes mid-flight,
@@ -2991,7 +3076,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 	if keepalive and web:
 		_flush_web_keepalive()
 		return
-	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or _launch.pending.is_empty():
+	if not is_inside_tree() or not _open_launch_queue() or _launch.busy or (_launch.pending.is_empty() and not _is_alive_due()):
 		return
 	var dev := device_uid() if not web and not anonymous_analytics and _analytics.can_create_install_id() else ""
 	var hints := _analytics.envelope_hints(_testing_events())
@@ -3013,7 +3098,10 @@ func flush_standard_events(keepalive: bool = false) -> void:
 			return
 		if not _may_count_launches():
 			token = ""
-	var snapshot: Dictionary = _launch.snapshot(dev, web, hints, 0, token != "")
+	var alive_due := token == "" and dev != "" and _is_alive_due()
+	var snapshot: Dictionary = _launch.snapshot(dev, web, hints, 0, token != "", is_play_session_agreed())
+	if alive_due and _launch.add_alive(snapshot, _sign_of_life(), _session_build_id, hints):
+		_next_alive_msec = Time.get_ticks_msec() + ALIVE_MSEC
 	if snapshot.is_empty():
 		return
 	var batch: Array = snapshot["events"]
@@ -3031,6 +3119,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 			_finish_launch_batch(batch, {})
 			return
 	var http := HTTPRequest.new()
+	http.process_mode = Node.PROCESS_MODE_ALWAYS
 	_launch_http = http
 	http.timeout = 15.0
 	http.max_redirects = 0
@@ -3060,7 +3149,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 			push_warning("[Blazium test] %s: not sent. %s" % [str(batch[0].get("event", "")), why])
 		_finish_launch_batch(batch, reply, retry_after)
 	)
-	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0]["build_id"])])
+	var headers := PackedStringArray(["Content-Type: application/json", "X-App-Id: " + game_uid, "X-Build-Id: " + str(batch[0].get("build_id", _session_build_id))])
 	if token != "":
 		headers.append("Authorization: Bearer " + token)
 	if http.request(_api() + "/public/events", headers, HTTPClient.METHOD_POST, JSON.stringify(snapshot)) != OK:

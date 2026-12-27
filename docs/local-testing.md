@@ -23,6 +23,7 @@ godot --headless --path . --import --quit
 godot --headless --path . --script res://tests/launch_queue_test.gd
 godot --headless --path . --script res://tests/class_name_test.gd
 godot --headless --path . --script res://tests/analytics_plugin_test.gd
+godot --headless --path . --script res://tests/play_session_test.gd
 godot --headless --path . --script res://tests/metrics_test.gd
 godot --headless --path . --script res://tests/event_flush_account_test.gd
 godot --headless --path . --script res://tests/account_reply_generation_test.gd

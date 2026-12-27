@@ -44,6 +44,7 @@ required_methods = [
     "get_consent",
     "has_consent",
     "is_consent_set",
+    "is_play_session_agreed",
     "flush_events",
     "reset_install_id",
     "delete_my_data",
@@ -98,6 +99,21 @@ assert dev_fn.index("can_create_install_id()") < dev_fn.index("cfg.save(DEVICE_F
 for path in Path("addons").rglob("*.gd"):
     src = path.read_text(encoding="utf-8")
     assert "get_unique_id" not in src, f"hardware ID read forbidden in {path}"
+
+# ---- The words of the consent window are approved, and the same as in Blazium Engine ----
+form = Path("addons/blazium_games/blazium_consent_form.gd").read_text(encoding="utf-8")
+for words in (
+    "Diagnostic & Usage Data",
+    "Choose what optional data this game may send to help improve stability and performance. You can change these choices anytime in Settings.",
+    "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed.",
+    "Send script error reports and recent scene context when an unhandled error occurs.",
+    "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns.",
+    "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page.",
+):
+    assert f'"{words}"' in form, f"changed text in the consent window: {words}"
+# Nothing else may say that the player read these words.
+assert games.count("AnalyticsHelper.WINDOW_TEXT") == 2
+assert "_set_consent_from_window(" in form
 
 # ---- Blazium Engine Analytics singleton delegation ----
 assert 'Engine.has_singleton("Analytics")' in games
