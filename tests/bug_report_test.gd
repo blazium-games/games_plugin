@@ -66,6 +66,7 @@ func _main() -> void:
 	await _parts_left_out()
 	await _kept_and_sent_later()
 	await _form()
+	_log_text()
 	_server.stop()
 	DirAccess.remove_absolute(SHOT)
 	print("bug report ok" if failures == 0 else "bug report failures: %d" % failures)
@@ -244,6 +245,60 @@ func _form() -> void:
 	_check(got == ["bug-9", "closed"] and not form.is_open() and not paused, "form: the game goes on")
 	form.free()
 	g.free()
+
+## What the form takes from the log. All names and values are invented.
+func _log_text() -> void:
+	var text: GDScript = load("res://addons/blazium_games/blazium_log_text.gd")
+	var file := "user://bug_report_log.txt"
+	var homes: Array[String] = ["C:\\Homes\\ann.lee", ""]
+	var names: Array[String] = ["ANNS-DESK", "Ann Lee", "", "Invented Card 5", "Invented Chip 9"]
+	var boot := "\n".join(["Engine v4.8.stable - https://example.test", "Vulkan 1.4.312 - Forward+ - Using Device #0: Invented - Invented Card 5",
+		"OpenGL API 3.3.0 Invented 560.94 - Compatibility - Using Device: Invented - Invented Card 5", "Command line: --password", "  opensesame",
+		"Computer name: ANNS-DESK", "Device ID: a1b2c3d4e5f60718293a4b5c6d7e8f90", ""])
+	var mark: String = text.GAME_START + "\n"
+	var game := "\n".join(["opened the chest", "ERROR: Invalid call. Nonexistent function 'open' in base 'Nil'.", "   at: _ready (res://door_03.gd:41)",
+		"door 3 at (12.5, -3.25, 100.0), code 126, 2026-12-27 03:21:12"])
+	var later := "\n".join(["", "saved C:\\Homes\\ann.lee\\save.dat for Ann Lee on anns-desk", "again c:/homes/ANN.LEE/save.dat",
+		"copied E:\\Users\\ann.lee\\a.dat to /home/annlee/a.dat and /users/ann lee/b.dat", "GET https://example.test/v1/me?access_token=opensesame&x=1",
+		"Authorization: Bearer opensesame1234", "session eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbm4ifQ.opensesame", "api_key = 'opensesame', password: open sesame", "userId: ann",
+		"joined 203.0.113.7, mail ann.lee@example.test, steam 76561190000000001, fe80::1ff:fe23:4567:890a, 0a-1b-2c-3d-4e-5f",
+		"device a1b2c3d4e5f60718293a4b5c6d7e8f90 on Invented Card 5", "opaque Zq8Xw2Lm5Np7Rt1Vb4Kc9Hd3Gf6Js0Ya end"])
+	var save := func(content: String) -> void:
+		var out := FileAccess.open(file, FileAccess.WRITE)
+		out.store_string(content)
+		out.close()
+	var safe := func(what: String, content: String) -> void:
+		for value in ["ann", "opensesame", "open sesame", "a1b2c3d4e5", "Invented", "203.0.113", "eyJ", "76561190", "fe23", "0a-1b", "Zq8X", "560.94"]:
+			_check(not content.containsn(value), "log: %s holds %s" % [what, value])
+
+	save.call(boot + mark + game)
+	_check(text.end(file, 0, homes, names) == game, "log: a short log has only the lines of the game, unchanged")
+	_check(text.end(file, -1, homes, names) == "" and text.end(file, boot.length() + 1, homes, names) == "" and text.end(file, 1000000, homes, names) == "", "log: nobody knows where the game starts")
+	save.call(boot + game)
+	_check(text.end(file, 0, homes, names) == "", "log: without the mark no log is sent")
+
+	save.call(boot + mark + game + later)
+	var got: String = text.end(file, boot.length(), homes, names)
+	safe.call("a short log", got)
+	_check(got.begins_with(game) and got.contains("saved ...\\save.dat for ... on ...") and got.ends_with("opaque ... end"), "log: the rest stays")
+
+	save.call(boot + "x".repeat(text.LIMIT - boot.length() - 20) + mark + game)
+	_check(text.end(file, 0, homes, names) == game, "log: a mark across two reads")
+	save.call(boot + mark + "another line\n".repeat(20000) + game + later)
+	got = text.end(file, boot.length(), homes, names)
+	safe.call("a long log", got)
+	_check(got.length() > text.LIMIT / 2 and got.length() <= text.LIMIT and got.begins_with("another line\n") and got.contains(game), "log: the last lines, from the start of a line")
+
+	got = text.clean(boot + game, homes, names)
+	safe.call("the start block", got)
+	_check(got.ends_with(game) and text.clean("x".repeat(5000), homes, names).length() <= 2000, "log: the lines of the game stay, and a very long line is cut")
+	DirAccess.remove_absolute(file)
+	_check(text.end(file, 0, homes, names) == "", "log: no file")
+
+	# The log of this very run, when the project writes one.
+	got = text.last_lines()
+	for name in text.names():
+		_check(name.strip_edges().length() < 2 or not got.containsn(name.strip_edges()), "log: the log of this run names the computer, the user or the hardware")
 
 func _until(cond: Callable) -> void:
 	var start := Time.get_ticks_msec()
