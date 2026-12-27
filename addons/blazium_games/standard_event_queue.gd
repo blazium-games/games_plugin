@@ -19,6 +19,8 @@ const INTERVAL_MS := 30000
 
 const LAUNCH_EVENTS := ["session_start", "boot_ok", "first_input", "session_end", "quit"]
 const PROTECTED_EVENTS := ["session_start", "boot_ok", "first_input", "session_end", "quit", "purchase"]
+## Marks a row of a play session the player agreed to have recorded. It is never sent.
+const AGREED := "_sessions_agreed"
 const FORBIDDEN_DISK_KEYS := ["device_uid", "install_id", "user_id"]
 
 var path := ""
@@ -32,6 +34,8 @@ var session := _random_hex16()
 var fresh := {}
 ## Set by the owner: a player is signed in and has agreed to analytics.
 var provable := false
+## Set by the owner: the player agreed to a record of this play session, in words that named it.
+var agreed := false
 var _jitter := RandomNumberGenerator.new()
 var _bytes := 0
 var _web_build := ""
@@ -142,18 +146,22 @@ func _eligible(row: Dictionary, now: int) -> bool:
 		return false
 	if _has_forbidden_disk_key(row) or _contains_nul(row):
 		return false
+	if row.has(AGREED) and typeof(row[AGREED]) != TYPE_BOOL:
+		return false
+	var fields := row.size() - int(row.has(AGREED))
 	# Launch rows keep the strict six-or-seven field shape so a damaged queue
 	# never forwards unexpected fields from disk.
 	if kind in LAUNCH_EVENTS:
 		match kind:
 			"session_start", "quit":
-				return row.size() == 6
+				return fields == 6
 			"session_end":
-				return row.size() == 7 and _integer(row.get("seconds"), 0, 86400)
+				# A run that did not end by itself says so.
+				return fields - int(row.get("ending") == "recovered") == 7 and _integer(row.get("seconds"), 0, 86400)
 			"boot_ok", "first_input":
-				return row.size() == 7 and _integer(row.get("ms"), 0, 600000)
+				return fields == 7 and _integer(row.get("ms"), 0, 600000)
 		return false
-	if row.size() > MAX_EVENT_FIELDS:
+	if fields > MAX_EVENT_FIELDS:
 		return false
 	if _max_depth(row, 0) > MAX_OBJECT_DEPTH:
 		return false
@@ -268,6 +276,8 @@ func append(rows: Array, web: bool = false) -> bool:
 			row["event_id"] = new_id(row_session)
 		if not row.has("client_time"):
 			row["client_time"] = now
+		if agreed and not row.has(AGREED):
+			row[AGREED] = true
 		if not _eligible(row, now):
 			return false
 		added_bytes += _line_bytes(row)
@@ -321,7 +331,7 @@ func ready() -> bool:
 func has_fresh() -> bool:
 	return pending.any(func(row): return fresh.has(row["event_id"]))
 
-func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}, max_bytes: int = 0, fresh_only: bool = false) -> Dictionary:
+func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}, max_bytes: int = 0, fresh_only: bool = false, sessions_agreed: bool = false) -> Dictionary:
 	if busy or pending.is_empty():
 		return {}
 	var now := int(Time.get_unix_time_from_system())
@@ -335,14 +345,11 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 	# launches under their original build until it is played again or expires.
 	var build := _web_build if web and _web_build != "" else str(rows[0]["build_id"])
 	var limit := max_bytes if max_bytes > 0 else (WEB_BATCH_LIMIT if web else BATCH_LIMIT)
-	# The service corrects the event times when this clock is wrong. A retry gets a new value.
-	var envelope := {"sent_at": now, "partial": true, "events": []}
-	for k in envelope_extra.keys():
-		if not k in ["sent_at", "partial", "events"]:
-			envelope[k] = envelope_extra[k]
+	var envelope := _envelope(envelope_extra)
 	var size := JSON.stringify(envelope).to_utf8_buffer().size()
 	var batch: Array = []
 	var want_launch := -1
+	var batch_agreed := false
 	for item in rows:
 		if batch.size() >= MAX_BATCH_EVENTS:
 			break
@@ -356,7 +363,14 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 				want_launch = item_is_launch
 			elif item_is_launch != want_launch:
 				continue
+		# One request says for all its events whether the player agreed to the record.
+		var row_agreed: bool = sessions_agreed and item.get(AGREED) == true
+		if batch.is_empty():
+			batch_agreed = row_agreed
+		elif row_agreed != batch_agreed:
+			break
 		var copy: Dictionary = item.duplicate(true)
+		copy.erase(AGREED)
 		if web:
 			copy["anonymous"] = true
 		elif device != "":
@@ -374,7 +388,33 @@ func snapshot(device: String, web: bool = false, envelope_extra: Dictionary = {}
 		return {}
 	busy = true
 	envelope["events"] = batch
+	if batch_agreed:
+		envelope["sessions_agreed"] = true
 	return envelope
+
+func _envelope(extra: Dictionary) -> Dictionary:
+	# The service corrects the event times when this clock is wrong. A retry gets a new value.
+	var envelope := {"sent_at": int(Time.get_unix_time_from_system()), "partial": true, "events": []}
+	for k in extra.keys():
+		if not k in ["sent_at", "partial", "events"]:
+			envelope[k] = extra[k]
+	return envelope
+
+## Adds the sign of life of a play session to the last waiting events, or sends it alone. It is made
+## when it is sent and never waits on the disk. Returns false when older events have to go first.
+func add_alive(envelope: Dictionary, alive: Dictionary, build: String, extra: Dictionary) -> bool:
+	if envelope.is_empty():
+		if busy or not pending.is_empty():
+			return false
+		busy = true
+		envelope.merge(_envelope(extra))
+		envelope["sessions_agreed"] = true
+	else:
+		var rows: Array = envelope["events"]
+		if envelope.get("sessions_agreed") != true or rows.size() != pending.size() or rows.size() >= MAX_BATCH_EVENTS or str(rows[0]["build_id"]) != build:
+			return false
+	envelope["events"].append(alive)
+	return true
 
 static func bridge_request(batch: Array) -> Dictionary:
 	return {"launch_batch": true, "events": batch, "build_id": batch[0]["build_id"], "partial": true}
@@ -404,9 +444,10 @@ func acknowledge(batch: Array, reply: Dictionary) -> bool:
 		indexes[index] = true
 	var sent := {}
 	for row in batch:
-		sent[row["event_id"]] = true
-		fresh.erase(row["event_id"])
-	if not _replace(pending.filter(func(row): return not sent.has(row["event_id"]))):
+		if row.has("event_id"): # A sign of life has none.
+			sent[row["event_id"]] = true
+			fresh.erase(row["event_id"])
+	if not sent.is_empty() and not _replace(pending.filter(func(row): return not sent.has(row["event_id"]))):
 		return false
 	busy = false
 	attempts = 0

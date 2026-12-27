@@ -4,7 +4,7 @@ extends RefCounted
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.11.0"
+const SDK_VERSION := "godot-plugin/1.12.0"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800
@@ -15,6 +15,9 @@ const ENGINE_CONSENT_FILE := "user://telemetry_consent.json"
 ## The first words of that window that name everything this addon sends. The engine writes down which
 ## words the player answered. An answer to older words does not start the addon.
 const ENGINE_WINDOW_TEXT := 2
+## The words of BlaziumConsentForm, with the number the engine gives to the same words. They name the
+## play sessions and the random ID. Only a yes to them makes a record of each play session.
+const WINDOW_TEXT := 2
 const CONSENT_CATEGORIES := ["crashes", "errors", "performance", "usage"]
 const VALID_ERROR_SEVERITIES := ["debug", "info", "warning", "error", "critical"]
 
@@ -26,6 +29,8 @@ var _consent := {
 	"performance": false,
 	"usage": false,
 }
+## Which words the player answered in each category. 0 is an answer that came without a window.
+var _window_text := {"crashes": 0, "errors": 0, "performance": 0, "usage": 0}
 ## Categories the player accepted through set_consent() after the last answer in the engine's window,
 ## and the time of the engine's file at that moment. A later answer there changes the file.
 var _newer_yes: Array = []
@@ -62,6 +67,7 @@ func load_consent() -> void:
 	_consent_set = true
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = bool(cfg.get_value("consent", cat, false))
+		_window_text[cat] = int(cfg.get_value("window_text", cat, 0))
 	var newer: Variant = cfg.get_value("engine", "newer_yes", [])
 	_newer_yes = newer if typeof(newer) == TYPE_ARRAY else []
 	_newer_yes_stamp = int(cfg.get_value("engine", "stamp", 0))
@@ -95,16 +101,18 @@ func can_create_install_id() -> bool:
 	load_consent()
 	return _consent_set and bool(_consent.get("usage", false))
 
-func set_consent(choice: Variant) -> Dictionary:
+## window_text names the words the player answered for each category. Leave it out when they were not
+## those of the consent window.
+func set_consent(choice: Variant, window_text: Dictionary = {}) -> Dictionary:
 	load_consent()
 	if typeof(choice) == TYPE_BOOL:
 		var accepted := bool(choice)
 		for cat in CONSENT_CATEGORIES:
-			_consent[cat] = accepted
+			_answer(cat, accepted, 0)
 	elif typeof(choice) == TYPE_DICTIONARY:
 		for cat in CONSENT_CATEGORIES:
 			if choice.has(cat):
-				_consent[cat] = bool(choice[cat])
+				_answer(cat, bool(choice[cat]), int(window_text.get(cat, 0)))
 	else:
 		return get_consent()
 	_consent_set = true
@@ -112,11 +120,23 @@ func set_consent(choice: Variant) -> Dictionary:
 	_save_consent()
 	return get_consent()
 
+## The same yes again, without a window, does not take back which words the player had read.
+func _answer(category: String, yes: bool, words: int) -> void:
+	if words > 0 or bool(_consent[category]) != yes or not _consent_set:
+		_window_text[category] = words
+	_consent[category] = yes
+
+func get_window_text(category: String) -> int:
+	load_consent()
+	return int(_window_text.get(category, 0)) if _consent_set else 0
+
 func _save_consent() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("consent", "set", true)
 	for cat in CONSENT_CATEGORIES:
 		cfg.set_value("consent", cat, bool(_consent[cat]))
+		if int(_window_text[cat]) > 0:
+			cfg.set_value("window_text", cat, int(_window_text[cat]))
 	if not _newer_yes.is_empty():
 		cfg.set_value("engine", "newer_yes", _newer_yes)
 		cfg.set_value("engine", "stamp", _newer_yes_stamp)
@@ -152,7 +172,7 @@ func take_window_answer() -> bool:
 			choice[cat] = str(file.get(cat, "")) == "accepted"
 	if choice.is_empty():
 		return false
-	set_consent(choice)
+	set_consent(choice, words)
 	return true
 
 static func _engine_stamp() -> int:
@@ -183,6 +203,7 @@ func reset_consent_file() -> void:
 	_window_answers_seen = -1
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = false
+		_window_text[cat] = 0
 	if FileAccess.file_exists(CONSENT_FILE):
 		DirAccess.remove_absolute(CONSENT_FILE)
 
@@ -212,6 +233,7 @@ func load_state() -> void:
 			"started_unix": int(cfg.get_value("active_session", "started_unix", 0)),
 			"last_seen_unix": int(cfg.get_value("active_session", "last_seen_unix", 0)),
 			"anonymous": bool(cfg.get_value("active_session", "anonymous", true)),
+			"agreed": bool(cfg.get_value("active_session", "agreed", false)),
 		}
 
 func _save_state() -> void:
@@ -253,6 +275,7 @@ func pop_unclosed_session(can_persist: bool) -> Dictionary:
 	var started := int(_active_session.get("started_unix", 0))
 	var last_seen := int(_active_session.get("last_seen_unix", started))
 	var anon := bool(_active_session.get("anonymous", true))
+	var agreed := bool(_active_session.get("agreed", false))
 	_active_session.clear()
 	if can_persist:
 		_save_state()
@@ -267,9 +290,10 @@ func pop_unclosed_session(can_persist: bool) -> Dictionary:
 		"seconds": clampi(last_seen - started, 0, 86400),
 		"client_time": last_seen,
 		"anonymous": anon,
+		"agreed": agreed,
 	}
 
-func mark_session_open(session_id: String, build_id: String, started_unix: int, anonymous: bool, can_persist: bool) -> void:
+func mark_session_open(session_id: String, build_id: String, started_unix: int, anonymous: bool, can_persist: bool, agreed: bool = false) -> void:
 	load_state()
 	_sessions += 1
 	_active_session = {
@@ -279,6 +303,7 @@ func mark_session_open(session_id: String, build_id: String, started_unix: int, 
 		"started_unix": started_unix,
 		"last_seen_unix": started_unix,
 		"anonymous": anonymous,
+		"agreed": agreed,
 	}
 	if can_persist:
 		_save_state()
