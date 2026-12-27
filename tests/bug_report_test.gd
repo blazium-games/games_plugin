@@ -259,7 +259,7 @@ func _log_text() -> void:
 	var game := "\n".join(["opened the chest", "ERROR: Invalid call. Nonexistent function 'open' in base 'Nil'.", "   at: _ready (res://door_03.gd:41)",
 		"door 3 at (12.5, -3.25, 100.0), code 126, 2026-12-27 03:21:12"])
 	var later := "\n".join(["", "saved C:\\Homes\\ann.lee\\save.dat for Ann Lee on anns-desk", "again c:/homes/ANN.LEE/save.dat",
-		"copied D:\\Users\\ann.lee\\a.dat to /home/annlee/a.dat and /Users/ann lee/b.dat", "GET https://example.test/v1/me?access_token=opensesame&x=1",
+		"copied E:\\Users\\ann.lee\\a.dat to /home/annlee/a.dat and /users/ann lee/b.dat", "GET https://example.test/v1/me?access_token=opensesame&x=1",
 		"Authorization: Bearer opensesame1234", "session eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbm4ifQ.opensesame", "api_key = 'opensesame', password: open sesame", "userId: ann",
 		"joined 203.0.113.7, mail ann.lee@example.test, steam 76561190000000001, fe80::1ff:fe23:4567:890a, 0a-1b-2c-3d-4e-5f",
 		"device a1b2c3d4e5f60718293a4b5c6d7e8f90 on Invented Card 5", "opaque Zq8Xw2Lm5Np7Rt1Vb4Kc9Hd3Gf6Js0Ya end"])
