@@ -3317,7 +3317,8 @@ func _part(body: PackedByteArray, boundary: String, name: String, value: String)
 ## server, which checks it once with its server key). A game never mints a token: it asks, and the service signs one
 ## for the signed-in player. The reply is {"ok": true, "token", "audience", "game_uid", "expires_at",
 ## "expires_in", "guest"} or {"ok": false, "code", "error"}. Use it with await. A token is cached until a
-## minute before it expires. Treat it as a secret: do not log it or save it.
+## minute before it expires. Only a "server" token is new each time, because a server accepts it once.
+## Treat it as a secret: do not log it or save it.
 ##
 ## In the browser, a signed-out visitor of a free game with anonymous play on gets a guest Scripted API
 ## token: "guest" is true and "user_id" is the guest id, which lasts for this play session only.
@@ -3408,6 +3409,8 @@ func request_scoped_token(audience: String) -> Dictionary:
 			# Kept apart from the cache: start_login() clears the cache, and this token is what bind_guest sends.
 			_guest_sapi_token = reply["token"]
 			_guest_sapi_until = Time.get_ticks_msec() + maxi(0, seconds) * 1000
+	if want == "server":
+		return reply # It works once, so it is never kept.
 	var margin := 60 if seconds > 120 else int(seconds / 2.0)
 	_scoped_tokens[want] = {"reply": reply, "until": Time.get_ticks_msec() + maxi(0, seconds - margin) * 1000}
 	return reply.duplicate()
