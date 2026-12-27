@@ -104,7 +104,7 @@ assert 'var token := jwt' in ms and '"Authorization: Bearer " + token' in ms
 
 # request_scoped_token prefers the login jwt over the Steam session and the web play token.
 rst = games.split("func request_scoped_token", 1)[1].split("func forget_scoped_tokens", 1)[0]
-assert rst.index('if jwt != ""') < rst.index("elif steam_token") < rst.index('elif OS.get_name() == "Web"')
+assert rst.index('if jwt != ""') < rst.index("elif steam_token") < rst.index("elif _is_web_platform()")
 assert "_guest_sapi_token = reply" in rst
 
 # The addon signs in over the websocket only; there is no polling body to extend.
