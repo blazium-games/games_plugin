@@ -81,7 +81,8 @@ func _run_all() -> void:
 	_answer(ask, 2)
 	await _speed(g, 2, "the group gets its value")
 	_check(seen == [2], "the game never sees the normal value in between")
-	_check(not FileAccess.get_file_as_string(g._remote_config._path).contains("events-one"), "the token is not saved")
+	var saved := FileAccess.get_file_as_string(g._remote_config._path) if FileAccess.file_exists(g._remote_config._path) else ""
+	_check(not saved.contains("events-one") and not saved.contains("speed"), "neither the token nor the value of the group is saved")
 	g.refresh_config()
 	ask = await _config_request()
 	_check(_auth(ask) == "Bearer events-one", "later requests carry it at once")

@@ -70,13 +70,15 @@ func open_cache(game_uid: String) -> bool:
 		_experiment_id = str(parsed.get("experiment_id", ""))
 		_experiment_variant = str(_experiments.get(_experiment_id, ""))
 	_updated_at = int(parsed.get("updated_at", 0))
-	_personal = parsed.get("personal") == true
 	_groups = parsed.get("player_groups") == true
 	return true
 
 func _save_cache() -> bool:
 	if _path == "":
 		return false
+	if _personal:
+		# At the next start, without the internet, somebody else may play. The normal values stay saved.
+		return true
 	var payload := {
 		"version": _version,
 		"etag": _etag,
@@ -87,8 +89,6 @@ func _save_cache() -> bool:
 	if not _experiments.is_empty():
 		payload["experiment_id"] = _experiment_id
 		payload["experiments"] = _experiments
-	if _personal:
-		payload["personal"] = true
 	if _groups:
 		payload["player_groups"] = true
 	var encoded := JSON.stringify(payload)
