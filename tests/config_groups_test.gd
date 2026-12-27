@@ -55,6 +55,32 @@ func _speed(g: LocalGames, want: int, what: String) -> void:
 			break
 	_check(g.get_config_int("speed", 0) == want, what)
 
+## A Web export: the page signs the player in and out, and its own address gives out the token.
+class WebGames extends LocalGames:
+	func _web_token_url() -> String:
+		return api_base + "/tokens"
+
+func _web_player(signed_in: bool) -> LocalGames:
+	var g := WebGames.new()
+	g.mock_web = true
+	g.mock_web_bridged = true
+	g.mock_web_signed_in = signed_in
+	g.api_base = "http://127.0.0.1:%d/api/v1" % _port
+	g.game_uid = GAME_UID
+	g.analytics_build_id = TEST_BUILD
+	g.event_flush_seconds = 0.0
+	g.anonymous_analytics = false
+	g.auto_refresh_config = false
+	root.add_child(g)
+	g.auto_refresh_config = false
+	g.set_consent(true)
+	g.clear_config_cache()
+	return g
+
+func _page_signs(g: LocalGames, signed_in: bool) -> void:
+	g.adopt_bridge_session() # the bridge calls this first
+	g.mock_web_signed_in = signed_in
+
 func _main() -> void:
 	_server.listen(0, "127.0.0.1")
 	_port = _server.get_local_port()
@@ -142,6 +168,46 @@ func _run_all() -> void:
 		await _speed(g, 1, "the normal value")
 		_check(await _wait_req("/tokens", 300) == null, "no token is asked for")
 		await _dispose(g)
+
+	print("-- a Web export")
+	_clear_conns()
+	_clean_user_files()
+	g = _web_player(false)
+	g.refresh_config()
+	_answer(await _config_request(), 1)
+	await _speed(g, 1, "a guest of the page gets the normal value")
+	_check(await _wait_req("/tokens", 300) == null, "and no token is asked for")
+	var refused := await g.request_scoped_token("events")
+	_check(refused.get("code") == "bad_audience", "a guest cannot have one either")
+	_page_signs(g, true)
+	await _give_token("events-web")
+	ask = await _config_request()
+	_check(_auth(ask) == "Bearer events-web", "the sign-in on the page asks at once")
+	_answer(ask, 2)
+	await _speed(g, 2, "and the group gets its value")
+	_page_signs(g, false)
+	ask = await _config_request()
+	_check(g.get_config_int("speed", 0) == 0 and _auth(ask) == "", "signing out on the page ends the value of the group")
+	_answer(ask, 1)
+	await _speed(g, 1, "the normal value comes")
+
+	print("-- another player of the page while the token is on its way")
+	_page_signs(g, true)
+	var first: Variant = await _wait_req("/tokens")
+	_check(first != null, "the token of the first one is asked for")
+	_page_signs(g, true)
+	if first != null:
+		_reply_http(first, 200, JSON.stringify({"ok": true, "token": "events-old", "expires_in": 600}))
+	await _give_token("events-new")
+	ask = await _config_request()
+	_check(_auth(ask) == "Bearer events-new", "the old token is not used, and the new player does not wait")
+	_page_signs(g, false)
+	_answer(ask, 2)
+	ask = await _config_request()
+	_check(g.get_config_int("speed", 0) == 1 and _auth(ask) == "", "a late answer for the one before is not used")
+	_answer(ask, 1)
+	await _speed(g, 1, "the normal value stays")
+	await _dispose(g)
 
 	print("-- no token to be had")
 	_clear_conns()

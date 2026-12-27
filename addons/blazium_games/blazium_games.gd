@@ -278,6 +278,15 @@ func _bridge_data(res: Dictionary) -> Dictionary:
 func adopt_bridge_session() -> void:
 	_drop_guest_token()
 	_end_account_session()
+	_launch_token_retry = 0
+	_drop_group_values()
+
+## Values for a group of players belong to the one who was signed in, and the next one may have others.
+func _drop_group_values() -> void:
+	if _remote_config.is_personal():
+		_forget_experiments.call_deferred()
+	elif _remote_config.uses_groups():
+		refresh_config.call_deferred()
 
 func _drop_guest_token() -> void:
 	_guest_sapi_token = ""
@@ -618,11 +627,7 @@ func _new_login_session() -> void:
 	_event_flushing = false
 	_signed_in_retry_request_id = ""
 	_signed_in_retry_count = 0
-	# Values for a group of players belong to the one who was signed in.
-	if _remote_config.is_personal():
-		_forget_experiments.call_deferred()
-	elif _remote_config.uses_groups():
-		refresh_config.call_deferred()
+	_drop_group_values()
 
 ## Wraps a request_completed handler for a request made for the signed-in account. Call it in the
 ## same frame the request is sent: it records that sign-in (the login, and the Steam session when the
@@ -1845,7 +1850,7 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 		headers.append("If-None-Match: " + etag)
 	_config_fetching = true
 	var target_game := game_uid
-	var login := _login_gen
+	var login := [_login_gen, session_epoch]
 	var http := HTTPRequest.new()
 	_config_http = http
 	http.timeout = 10.0
@@ -1859,7 +1864,7 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 		_config_fetching = false
 		if target_game != game_uid:
 			return
-		if (rollout_key != "" and rollout_key != _config_rollout_key()) or (token != "" and login != _login_gen):
+		if (rollout_key != "" and rollout_key != _config_rollout_key()) or (token != "" and login != [_login_gen, session_epoch]):
 			# The player said no while this answer was on its way, or somebody else signed in. It can hold
 			# values of a test or a group, and a request made in the meantime did not start.
 			refresh_config.call_deferred(explicit_build_id)
@@ -1883,18 +1888,18 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 		_config_fetching = false
 
 func _may_ask_for_group() -> bool:
-	return jwt != "" and OS.get_name() != "Web" and _config_rollout_key() != ""
+	return (_is_web_signed_in() if _is_web_platform() else jwt != "") and _config_rollout_key() != ""
 
 ## Asks as the signed-in player. Without a token the answer is the one for everybody.
 func _ask_for_group(explicit_build_id: String) -> void:
 	_config_fetching = true
-	var login := _login_gen
+	var login := [_login_gen, session_epoch]
 	var game := game_uid
 	var token := await _launch_token()
 	_config_fetching = false
 	if not is_inside_tree():
 		return
-	if game != game_uid or login != _login_gen or not _may_ask_for_group():
+	if game != game_uid or login != [_login_gen, session_epoch] or not _may_ask_for_group():
 		refresh_config.call_deferred(explicit_build_id)
 		return
 	_request_config(explicit_build_id, token, true)
@@ -2761,11 +2766,11 @@ func _is_player_build() -> bool:
 func _launch_token() -> String:
 	if Time.get_ticks_msec() < _launch_token_retry:
 		return ""
-	var gen := _login_gen
+	var gen := [_login_gen, session_epoch]
 	var reply := await request_scoped_token("events")
 	if bool(reply.get("ok", false)):
 		return str(reply["token"])
-	if gen == _login_gen:
+	if gen == [_login_gen, session_epoch]:
 		_launch_token_retry = Time.get_ticks_msec() + 10 * 60 * 1000
 	return ""
 
@@ -3236,8 +3241,8 @@ func request_scoped_token(audience: String) -> Dictionary:
 	var want := audience.strip_edges().to_lower()
 	if want != "sapi" and want != "lobby" and want != "server" and want != "events":
 		return _token_failure("bad_audience", "audience must be sapi, lobby, server or events")
-	if OS.get_name() == "Web" and want in ["server", "events"]:
-		return _token_failure("bad_audience", "a browser game asks for sapi or lobby")
+	if _is_web_platform() and (want == "server" or (want == "events" and not _is_web_signed_in())):
+		return _token_failure("bad_audience", "a browser game asks for sapi or lobby, and for events with a signed-in player")
 	var held = _scoped_tokens.get(want, null)
 	if typeof(held) == TYPE_DICTIONARY and Time.get_ticks_msec() < int(held.get("until", 0)):
 		return held["reply"].duplicate()
@@ -3259,7 +3264,7 @@ func request_scoped_token(audience: String) -> Dictionary:
 		# once the Steam account is linked to a Blazium account (the service says so if it is not).
 		url = _api() + "/steam/" + game_uid.uri_encode() + "/tokens"
 		body = JSON.stringify({"token": steam_token, "audience": want})
-	elif OS.get_name() == "Web":
+	elif _is_web_platform():
 		play_session = true
 		url = _web_token_url()
 		if url == "":

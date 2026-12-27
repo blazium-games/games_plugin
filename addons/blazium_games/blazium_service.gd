@@ -434,6 +434,10 @@ func _apply_init(init: Dictionary) -> void:
 		and surface != "discord" and surface != "telegram"
 	_init_emitted = true
 	initialized.emit(true, init)
+	# The settings may have been asked for before the page said who is signed in.
+	var games := _games()
+	if games != null:
+		games._drop_group_values()
 
 ## No bridge: desktop, or the SDK did not answer. Calls become no-ops.
 func _go_off(web_timeout: bool) -> void:
