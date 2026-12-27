@@ -23,9 +23,9 @@ const LogText := preload("blazium_log_text.gd")
 @export var title_text := "Report a bug"
 @export var hint_text := "What happened, and what did you expect?"
 @export var picture_text := "Send this picture"
-@export var details_text := "Send technical details (scene, time, engine, system, window size, language, last log lines)"
+@export var details_text := "Send technical details (scene, time, engine, operating system and its version, window size, language, last log lines)"
 ## Shown instead of details_text when open() gets a text of the game.
-@export var details_note_text := "Send technical details (scene, time, engine, system, window size, language, last log lines, and a note from the game)"
+@export var details_note_text := "Send technical details (scene, time, engine, operating system and its version, window size, language, last log lines, and a note from the game)"
 @export var send_text := "Send"
 @export var cancel_text := "Cancel"
 @export var close_text := "Close"

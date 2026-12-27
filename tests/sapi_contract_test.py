@@ -74,7 +74,7 @@ assert "forget_scoped_tokens()" in note
 assert 'http.request_raw(_api() + "/games/" + game_uid.uri_encode() + "/bugs"' in games
 # A browser guest token says so, and SAPI calls name their build for analytics.
 token = games.split("func request_scoped_token", 1)[1].split("func forget_scoped_tokens", 1)[0]
-assert '"guest": bool(parsed.get("guest", false))' in token
+assert '"guest": bool(issued.get("guest", false))' in token
 assert 'reply["user_id"]' in token
 assert '"X-Build-Id: " + build' in sapi
 assert "blazium/game/build_id" in sapi

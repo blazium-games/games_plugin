@@ -38,7 +38,7 @@ func _give_token(token: String) -> void:
 	var ask = await _wait_req("/tokens")
 	_check(ask != null and JSON.parse_string(ask["req"]["body"]) == {"audience": "events"}, "asks for an events token")
 	if ask != null:
-		_reply_http(ask, 200, JSON.stringify({"ok": true, "token": token, "expires_in": 600}))
+		_reply_http(ask, 200, _token_answer(ask, token))
 
 func _main() -> void:
 	_server.listen(0, "127.0.0.1")
@@ -100,7 +100,7 @@ func _run_all() -> void:
 	g.record_standard_batch(TEST_BUILD, ["boot_ok"])
 	var ask = await _wait_req("/tokens")
 	_sign_in(g, "login-two")
-	_reply_http(ask, 200, JSON.stringify({"ok": true, "token": "events-one", "expires_in": 600}))
+	_reply_http(ask, 200, _token_answer(ask, "events-one"))
 	for _i in 20:
 		await process_frame
 	g.flush_standard_events()

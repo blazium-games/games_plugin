@@ -45,7 +45,7 @@ func _give_token(token: String, code: int = 200) -> void:
 	var ask: Variant = await _wait_req("/tokens")
 	_check(ask != null and JSON.parse_string(ask["req"]["body"]) == {"audience": "events"}, "asks for a short-lived token of this game")
 	if ask != null:
-		_reply_http(ask, code, JSON.stringify({"ok": true, "token": token, "expires_in": 600}))
+		_reply_http(ask, code, _token_answer(ask, token))
 
 func _speed(g: LocalGames, want: int, what: String) -> void:
 	for _i in 60:
@@ -182,7 +182,7 @@ func _run_all() -> void:
 				ended[0] = true).call()
 			var request: Variant = await _wait_req("/tokens", 300)
 			if request != null:
-				_reply_http(request, 200, JSON.stringify({"ok": true, "token": "%s-%d" % [audience, n], "expires_in": 600}))
+				_reply_http(request, 200, _token_answer(request, "%s-%d" % [audience, n]))
 			for _i in 120:
 				if ended[0]:
 					break
@@ -222,7 +222,7 @@ func _run_all() -> void:
 	_check(first != null, "the token of the first one is asked for")
 	_page_signs(g, true)
 	if first != null:
-		_reply_http(first, 200, JSON.stringify({"ok": true, "token": "events-old", "expires_in": 600}))
+		_reply_http(first, 200, _token_answer(first, "events-old"))
 	await _give_token("events-new")
 	ask = await _config_request()
 	_check(_auth(ask) == "Bearer events-new", "the old token is not used, and the new player does not wait")

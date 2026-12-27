@@ -503,6 +503,8 @@ func _web_lobby_and_ice() -> void:
 	_check(mapped["error"]["code"] == "AUTH_REQUIRED" and mapped["error"]["message"] == "sign in", "desktop: not_logged_on maps to AUTH_REQUIRED")
 	mapped = ServiceScript.desktop_token_error({"ok": false, "code": "service_unavailable", "error": "down"})
 	_check(mapped["error"]["code"] == "NETWORK" and mapped["error"]["retryable"] == true, "desktop: service_unavailable maps to NETWORK")
+	mapped = ServiceScript.desktop_token_error({"ok": false, "code": "http_409", "error": "Lobbies are off for this game"})
+	_check(mapped["error"]["code"] == "FEATURE_OFF" and mapped["error"]["retryable"] == false, "desktop: a feature that is off maps to FEATURE_OFF")
 	# Desktop: the BlaziumGames node supplies the lobby token (a signed-out game gets AUTH_REQUIRED).
 	var dsvc := _service()
 	root.add_child(dsvc)

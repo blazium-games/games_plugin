@@ -113,7 +113,7 @@ if reply.ok:
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
 
-A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. A `server` token is the exception: your dedicated server accepts it once, so each `request_scoped_token("server")` returns a new one (up to 1.12.1 the same one came back). Ask right before the player joins, at most 30 times a minute. Never log or save one.
+A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. A `server` token is the exception: your dedicated server accepts it once, so each `request_scoped_token("server")` returns a new one (up to 1.12.1 the same one came back). Ask right before the player joins, at most 30 times a minute. Up to 1.12.3 a signed-in player outside the browser got no token at all, because the addon did not read the answer of the service: update to 1.12.4. Never log or save one.
 
 ## Player sign-in outside the launcher
 
@@ -136,7 +136,7 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 
 `BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
-The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last lines of the game's log (at most 64 KiB) when the project writes one, and the text that you give to `open()`. When you give a text, the checkbox shows `details_note_text`, which also names the note from the game. From 1.12.3 on, the log starts at the line where the addon marks the start of the game, so the engine's own first lines, such as the graphics card, are left out. After it the form removes names of the computer and the user, user folders, IDs, email and network addresses, the options of web addresses, and what looks like a token or a password. This filter helps, but it cannot know every format: do not write names of players, passwords or other personal data into the log. Up to 1.12.2 the log could name the graphics card, and up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
+The technical details are the scene, the time, the engine and its version, the operating system and its version, the window size, the language, the last lines of the game's log (at most 64 KiB) when the project writes one, and the text that you give to `open()`. When you give a text, the checkbox shows `details_note_text`, which also names the note from the game. From 1.12.3 on, the log starts at the line where the addon marks the start of the game, so the engine's own first lines, such as the graphics card, are left out. After it the form removes names of the computer and the user, user folders, IDs, email and network addresses, the options of web addresses, and what looks like a token or a password. This filter helps, but it cannot know every format: do not write names of players, passwords or other personal data into the log. Up to 1.12.2 the log could name the graphics card, and up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
 
 ```gdscript
 var form := BlaziumBugForm.new()

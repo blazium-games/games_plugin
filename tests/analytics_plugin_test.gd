@@ -210,6 +210,11 @@ func _reply_http(conn, status_code: int, body_json: String, extra_headers: Packe
 	conn["replied"] = true
 
 # The remote config is read without an identifier, so it needs no consent.
+## The answer of the service holds the token in "data". The page of a browser game gives it out without that.
+func _token_answer(ask, token: String) -> String:
+	var data := {"ok": true, "token": token, "expires_in": 600}
+	return JSON.stringify({"success": true, "data": data} if str(ask["req"]["path"]).contains("/private/") else data)
+
 func _sent_without_config() -> Array:
 	return _conns.filter(func(c): return not c["buf"].get_string_from_utf8().begins_with("GET /api/v1/public/config?"))
 
