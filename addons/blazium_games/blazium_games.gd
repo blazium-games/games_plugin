@@ -3391,23 +3391,28 @@ func request_scoped_token(audience: String) -> Dictionary:
 		_session_over()
 	else:
 		_note_http(code, login)
-	if code < 200 or code >= 300 or typeof(parsed) != TYPE_DICTIONARY or str(parsed.get("token", "")) == "":
+	# The service wraps its answer: {"success": true, "data": {"token": ...}}. The play origin of a
+	# browser game answers without the wrapper. A refusal keeps its text under "error" in both.
+	var issued = parsed
+	if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("data", null)) == TYPE_DICTIONARY:
+		issued = parsed["data"]
+	if code < 200 or code >= 300 or typeof(issued) != TYPE_DICTIONARY or str(issued.get("token", "")) == "":
 		var key := "http_%d" % code
 		if typeof(parsed) == TYPE_DICTIONARY and str(parsed.get("code", "")) != "":
 			key = str(parsed["code"])
 		return _token_failure(key, _error_text(parsed, "the token was refused"))
-	var seconds := int(parsed.get("expires_in", 0))
+	var seconds := int(issued.get("expires_in", 0))
 	var reply := {
 		"ok": true,
-		"token": str(parsed["token"]),
+		"token": str(issued["token"]),
 		"audience": want,
-		"game_uid": str(parsed.get("game_uid", game_uid)),
-		"expires_at": str(parsed.get("expires_at", "")),
+		"game_uid": str(issued.get("game_uid", game_uid)),
+		"expires_at": str(issued.get("expires_at", "")),
 		"expires_in": seconds,
-		"guest": bool(parsed.get("guest", false)),
+		"guest": bool(issued.get("guest", false)),
 	}
 	if reply["guest"]:
-		reply["user_id"] = str(parsed.get("user_id", ""))
+		reply["user_id"] = str(issued.get("user_id", ""))
 		if want == "sapi":
 			# Kept apart from the cache: start_login() clears the cache, and this token is what bind_guest sends.
 			_guest_sapi_token = reply["token"]

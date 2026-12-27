@@ -394,7 +394,7 @@ static func desktop_token_error(reply: Dictionary) -> Dictionary:
 			mapped = "AUTH_REQUIRED"
 		"http_429":
 			mapped = "RATE_LIMITED"
-		"http_403", "http_404":
+		"http_403", "http_404", "http_409":
 			mapped = "FEATURE_OFF"
 	return error_result(mapped, str(reply.get("error", "the token was refused")), mapped == "NETWORK" or mapped == "RATE_LIMITED", code)
 

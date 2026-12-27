@@ -298,13 +298,13 @@ func _cache_scoped_token(games) -> bool:
 		printerr("HARNESS: scoped token request was not authorized as the current player")
 		await _reply(conn, 500, "{}")
 		return false
-	var sent: bool = await _reply(conn, 200, JSON.stringify({
+	var sent: bool = await _reply(conn, 200, JSON.stringify({"success": true, "data": {
 		"token": "scoped-token-placeholder",
 		"audience": "lobby",
 		"game_uid": GAME_UID,
 		"expires_in": 600,
 		"expires_at": "2033-05-18T03:33:20Z",
-	}))
+	}}))
 	if not sent:
 		printerr("HARNESS: scoped token reply was not sent")
 		return false
@@ -483,12 +483,12 @@ func _control_stale_scoped_token() -> void:
 		await _reply(conn, 500, "{}")
 		_dispose(games)
 		return
-	await _reply(conn, 200, JSON.stringify({
+	await _reply(conn, 200, JSON.stringify({"success": true, "data": {
 		"token": "scoped-token-placeholder",
 		"audience": "sapi",
 		"game_uid": GAME_UID,
 		"expires_in": 600,
-	}))
+	}}))
 	var start := Time.get_ticks_msec()
 	while not pending.get("done", false) and Time.get_ticks_msec() - start < WAIT_MS:
 		_poll_net()

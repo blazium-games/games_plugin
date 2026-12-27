@@ -348,13 +348,13 @@ func _cache_scoped_token(games, name: String) -> bool:
 		_check(false, name + " scoped token request did not use the Blazium login")
 		await _reply(conn, 500, "{}")
 		return false
-	var sent: bool = await _reply(conn, 200, JSON.stringify({
+	var sent: bool = await _reply(conn, 200, JSON.stringify({"success": true, "data": {
 		"token": SCOPED,
 		"audience": "lobby",
 		"game_uid": GAME_UID,
 		"expires_in": 600,
 		"expires_at": "2033-05-18T03:33:20Z",
-	}))
+	}}))
 	if not sent:
 		_check(false, name + " scoped token reply was not sent")
 		return false
