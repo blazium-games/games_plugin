@@ -201,6 +201,9 @@ var last_merged_guest := {}
 ## socket, admit ticket and relay servers they hold once it moves on.
 static var session_epoch := 0
 
+func _init() -> void:
+	preload("blazium_log_text.gd").mark_start()
+
 func _ready() -> void:
 	add_to_group("blazium_games")
 	if game_uid == "":

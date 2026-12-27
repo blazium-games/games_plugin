@@ -15,7 +15,7 @@ signal closed
 signal sent(bug_uid: String)
 
 const SHOT_PATH := "user://blazium_bug_shot.jpg"
-const MAX_LOG_TAIL := 64 * 1024
+const LogText := preload("blazium_log_text.gd")
 
 @export var form_theme: Theme
 ## Pauses the game while the form is open.
@@ -317,28 +317,8 @@ func _technical_details() -> String:
 	if _extra != "":
 		lines.append("")
 		lines.append(_extra)
-	var tail := _log_tail()
+	var tail: String = LogText.last_lines()
 	if tail != "":
 		lines.append("")
 		lines.append(tail)
 	return "\n".join(lines)
-
-## The end of the engine's own log file, when the project writes one, without the player's home folder.
-func _log_tail() -> String:
-	var path := str(ProjectSettings.get_setting_with_override("debug/file_logging/log_path"))
-	if not bool(ProjectSettings.get_setting_with_override("debug/file_logging/enable_file_logging")) or not path.begins_with("user://"):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var start := maxi(0, file.get_length() - MAX_LOG_TAIL)
-	file.seek(start)
-	var bytes := file.get_buffer(file.get_length() - start)
-	if start > 0:
-		bytes = bytes.slice(bytes.find(10) + 1)
-	var text := bytes.get_string_from_utf8()
-	for name in ["USERPROFILE", "HOME"]:
-		var home := OS.get_environment(name)
-		if home.length() > 3:
-			text = text.replace(home, "~").replace(home.replace("\\", "/"), "~")
-	return text

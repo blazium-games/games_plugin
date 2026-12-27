@@ -136,7 +136,7 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 
 `BlaziumBugForm` is a ready-made form. It takes a picture before it opens, and shows it. The picture and the technical details are only sent when the player ticks them.
 
-The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last 64 KiB of the game's log when the project writes one, and the text that you give to `open()`. When you give a text, the checkbox shows `details_note_text`, which also names the note from the game. Do not log passwords or personal data. Up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
+The technical details are the scene, the time, the engine and its version, the system, the window size, the language, the last lines of the game's log (at most 64 KiB) when the project writes one, and the text that you give to `open()`. When you give a text, the checkbox shows `details_note_text`, which also names the note from the game. From 1.12.3 on, the log starts at the line where the addon marks the start of the game, so the engine's own first lines, such as the graphics card, are left out. After it the form removes names of the computer and the user, user folders, IDs, email and network addresses, the options of web addresses, and what looks like a token or a password. This filter helps, but it cannot know every format: do not write names of players, passwords or other personal data into the log. Up to 1.12.2 the log could name the graphics card, and up to 1.12.0 the form also sent the processor, the graphics card and how long the game had been running.
 
 ```gdscript
 var form := BlaziumBugForm.new()
