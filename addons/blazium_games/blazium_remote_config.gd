@@ -18,6 +18,8 @@ var _experiment_id := ""
 var _experiment_variant := ""
 var _experiments := {}
 var _updated_at := 0
+var _personal := false
+var _groups := false
 
 func open_cache(game_uid: String) -> bool:
 	var uid := game_uid.strip_edges()
@@ -37,6 +39,8 @@ func open_cache(game_uid: String) -> bool:
 	_experiment_variant = ""
 	_experiments = {}
 	_updated_at = 0
+	_personal = false
+	_groups = false
 	if not FileAccess.file_exists(_path):
 		return true
 	var file := FileAccess.open(_path, FileAccess.READ)
@@ -66,11 +70,15 @@ func open_cache(game_uid: String) -> bool:
 		_experiment_id = str(parsed.get("experiment_id", ""))
 		_experiment_variant = str(_experiments.get(_experiment_id, ""))
 	_updated_at = int(parsed.get("updated_at", 0))
+	_groups = parsed.get("player_groups") == true
 	return true
 
 func _save_cache() -> bool:
 	if _path == "":
 		return false
+	if _personal:
+		# At the next start, without the internet, somebody else may play. The normal values stay saved.
+		return true
 	var payload := {
 		"version": _version,
 		"etag": _etag,
@@ -81,6 +89,8 @@ func _save_cache() -> bool:
 	if not _experiments.is_empty():
 		payload["experiment_id"] = _experiment_id
 		payload["experiments"] = _experiments
+	if _groups:
+		payload["player_groups"] = true
 	var encoded := JSON.stringify(payload)
 	if encoded.to_utf8_buffer().size() > MAX_CACHE_BYTES:
 		return false
@@ -106,6 +116,8 @@ func clear_cache() -> bool:
 	_experiment_variant = ""
 	_experiments = {}
 	_updated_at = 0
+	_personal = false
+	_groups = false
 	if _path == "":
 		return true
 	return not FileAccess.file_exists(_path) or DirAccess.remove_absolute(_path) == OK
@@ -115,6 +127,18 @@ func get_version() -> String:
 
 func get_etag() -> String:
 	return _etag
+
+## True when the values were chosen for the player who was signed in.
+func is_personal() -> bool:
+	return _personal
+
+## True when the last answer said that the game has values for a group of players.
+func uses_groups() -> bool:
+	return _groups
+
+static func names_groups(body: Dictionary) -> bool:
+	var data = body.get("data", body)
+	return typeof(data) == TYPE_DICTIONARY and data.get("player_groups") == true
 
 func get_channel() -> String:
 	return _channel
@@ -198,7 +222,8 @@ func get_json(key: String, default_value: Variant = {}) -> Variant:
 ## the new snapshot to disk. Experiment assignments are accepted only when
 ## allow_experiments is true (analytics consent granted). Returns true when
 ## values, version, or experiment assignments changed.
-func apply_response(body: Dictionary, etag: String = "", allow_experiments: bool = false) -> bool:
+## personal marks values that the service chose for the signed-in player.
+func apply_response(body: Dictionary, etag: String = "", allow_experiments: bool = false, personal: bool = false) -> bool:
 	var data: Dictionary = body
 	if typeof(body.get("data", null)) == TYPE_DICTIONARY:
 		data = body["data"]
@@ -259,6 +284,8 @@ func apply_response(body: Dictionary, etag: String = "", allow_experiments: bool
 	if next_etag != "":
 		_etag = next_etag
 	_updated_at = int(Time.get_unix_time_from_system())
+	_personal = personal
+	_groups = names_groups(body)
 	_save_cache()
 	return changed
 

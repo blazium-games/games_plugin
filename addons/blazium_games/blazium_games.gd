@@ -618,6 +618,11 @@ func _new_login_session() -> void:
 	_event_flushing = false
 	_signed_in_retry_request_id = ""
 	_signed_in_retry_count = 0
+	# Values for a group of players belong to the one who was signed in.
+	if _remote_config.is_personal():
+		_forget_experiments.call_deferred()
+	elif _remote_config.uses_groups():
+		refresh_config.call_deferred()
 
 ## Wraps a request_completed handler for a request made for the signed-in account. Call it in the
 ## same frame the request is sent: it records that sign-in (the login, and the Steam session when the
@@ -1792,10 +1797,20 @@ func _config_rollout_key() -> String:
 ## on disk for offline restarts, updates config_version for analytics events, and emits
 ## config_updated when values change. Never blocks game startup and works even if analytics
 ## consent was declined (without sending an install id).
+##
+## A developer can give a group of players other values. Only the service knows who is in a group, so
+## when it says that the game has such values, a signed-in player who agreed to analytics is asked for
+## with a short-lived "events" token. Nobody else and no other game sends one.
 func refresh_config(explicit_build_id: String = "") -> void:
 	if _config_fetching or not _valid_uid(game_uid) or not is_inside_tree():
 		return
 	_ensure_remote_config_loaded()
+	if _remote_config.uses_groups() and _may_ask_for_group():
+		_ask_for_group(explicit_build_id)
+	else:
+		_request_config(explicit_build_id)
+
+func _request_config(explicit_build_id: String, token: String = "", asked: bool = false) -> void:
 	var resolved_build := resolve_build_id(explicit_build_id)
 	if not LaunchQueue.valid_build_id(resolved_build):
 		resolved_build = "dev"
@@ -1823,11 +1838,14 @@ func refresh_config(explicit_build_id: String = "") -> void:
 		"X-App-Id: " + game_uid,
 		"X-Build-Id: " + resolved_build,
 	])
+	if token != "":
+		headers.append("Authorization: Bearer " + token)
 	var etag := _remote_config.get_etag()
 	if etag != "":
 		headers.append("If-None-Match: " + etag)
 	_config_fetching = true
 	var target_game := game_uid
+	var login := _login_gen
 	var http := HTTPRequest.new()
 	_config_http = http
 	http.timeout = 10.0
@@ -1839,37 +1857,61 @@ func refresh_config(explicit_build_id: String = "") -> void:
 		if _config_http == http:
 			_config_http = null
 		_config_fetching = false
-		if target_game != game_uid or result != HTTPRequest.RESULT_SUCCESS:
+		if target_game != game_uid:
 			return
-		if code == 304:
+		if (rollout_key != "" and rollout_key != _config_rollout_key()) or (token != "" and login != _login_gen):
+			# The player said no while this answer was on its way, or somebody else signed in. It can hold
+			# values of a test or a group, and a request made in the meantime did not start.
+			refresh_config.call_deferred(explicit_build_id)
+			return
+		if result != HTTPRequest.RESULT_SUCCESS or code == 304:
 			return
 		if code < 200 or code >= 300:
 			return
 		var parsed = JSON.parse_string(raw.get_string_from_utf8())
 		if typeof(parsed) != TYPE_DICTIONARY:
 			return
-		if rollout_key != "" and rollout_key != _config_rollout_key():
-			# The player said no while this answer was on its way. It can hold values of a test.
-			refresh_config.call_deferred(explicit_build_id)
+		if not asked and RemoteConfigHelper.names_groups(parsed) and _may_ask_for_group():
+			_ask_for_group(explicit_build_id)
 			return
-		var reply_etag := RemoteConfigHelper.extract_header(reply_headers, "etag")
-		var allow_exp := rollout_key != "" and not anonymous_analytics and has_consent("usage") and _analytics.can_create_install_id()
-		var changed := _remote_config.apply_response(parsed, reply_etag, allow_exp)
-		var ver := _remote_config.get_version()
-		if ver != "":
-			_config_version = ver
-		if allow_exp:
-			_take_experiments()
-		else:
-			_clear_active_experiments()
-		if changed:
-			config_updated.emit(_remote_config.get_all(), _remote_config.get_version())
+		_take_config(parsed, reply_headers, rollout_key, token != "")
 	)
 	if http.request(url, headers, HTTPClient.METHOD_GET) != OK:
 		http.queue_free()
 		if _config_http == http:
 			_config_http = null
 		_config_fetching = false
+
+func _may_ask_for_group() -> bool:
+	return jwt != "" and OS.get_name() != "Web" and _config_rollout_key() != ""
+
+## Asks as the signed-in player. Without a token the answer is the one for everybody.
+func _ask_for_group(explicit_build_id: String) -> void:
+	_config_fetching = true
+	var login := _login_gen
+	var game := game_uid
+	var token := await _launch_token()
+	_config_fetching = false
+	if not is_inside_tree():
+		return
+	if game != game_uid or login != _login_gen or not _may_ask_for_group():
+		refresh_config.call_deferred(explicit_build_id)
+		return
+	_request_config(explicit_build_id, token, true)
+
+func _take_config(parsed: Dictionary, reply_headers: PackedStringArray, rollout_key: String, personal: bool) -> void:
+	var reply_etag := RemoteConfigHelper.extract_header(reply_headers, "etag")
+	var allow_exp := rollout_key != "" and not anonymous_analytics and has_consent("usage") and _analytics.can_create_install_id()
+	var changed := _remote_config.apply_response(parsed, reply_etag, allow_exp, personal)
+	var ver := _remote_config.get_version()
+	if ver != "":
+		_config_version = ver
+	if allow_exp:
+		_take_experiments()
+	else:
+		_clear_active_experiments()
+	if changed:
+		config_updated.emit(_remote_config.get_all(), _remote_config.get_version())
 
 func get_config_string(key: String, default_value: String = "") -> String:
 	_ensure_remote_config_loaded()
@@ -1925,7 +1967,7 @@ func _clear_test_version() -> void:
 ## A player who says no to analytics gets the normal values again, not those of a test.
 func _forget_experiments() -> void:
 	_ensure_remote_config_loaded()
-	var had := not _remote_config.get_experiments().is_empty()
+	var had := _remote_config.is_personal() or not _remote_config.get_experiments().is_empty()
 	_clear_active_experiments()
 	if had:
 		_config_version = ""
