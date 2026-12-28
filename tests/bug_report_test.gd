@@ -15,8 +15,17 @@ const WAIT_MS := 3000
 class Probe:
 	extends GamesScript
 	var api_base := ""
+	var school: Object = null
 	func _api() -> String:
 		return api_base
+	func _engine_analytics_singleton() -> Object:
+		return school if school != null else super()
+
+class School:
+	extends RefCounted
+	var restricted := true
+	func is_restricted_session() -> bool:
+		return restricted
 
 var failures := 0
 var _server := TCPServer.new()
@@ -65,6 +74,7 @@ func _main() -> void:
 	await _tried_again()
 	await _parts_left_out()
 	await _kept_and_sent_later()
+	await _held_for_a_school()
 	await _form()
 	_log_text()
 	_known_names()
@@ -195,6 +205,46 @@ func _kept_and_sent_later() -> void:
 	_respond(conn, 200, '{"data":{"bug_uid":"bug-4"}}')
 	await _until(func(): return seen.size() == 1)
 	_check(seen == ["sent:bug-4"] and g._saved_bugs().is_empty(), "kept: sent once: %s" % [seen])
+	g.free()
+
+## In a restricted session of Blazium Engine nothing that waits is sent, at no occasion. Afterwards it is.
+func _held_for_a_school() -> void:
+	var g := _games()
+	var seen := _watch(g)
+	g.report_bug("before school")
+	var conn = await _wait_request("/public/bugs")
+	var key := str(conn.req.headers.get("idempotency-key"))
+	_respond(conn, 503, "{}")
+	await _until(func(): return seen.size() == 1)
+	g.free()
+	g = Probe.new()
+	g.api_base = _base
+	g.game_uid = GAME_UID
+	g.analytics_build_id = "build-7"
+	g.school = School.new()
+	root.add_child(g)
+	seen = _watch(g)
+	await process_frame
+	_check(g._bug_sending.is_empty() and g._saved_bugs() == [key], "school: the start sends nothing")
+	g.logged_in.emit("")
+	g.steam_signed_in.emit("", "")
+	_check(g._bug_sending.is_empty(), "school: a sign-in sends nothing")
+	g.report_bug("in school")
+	conn = await _wait_request("/public/bugs")
+	_check(conn != null and str(conn.req.headers.get("idempotency-key")) != key, "school: a new report is sent")
+	_respond(conn, 201, '{"data":{"bug_uid":"bug-5"}}')
+	await _until(func(): return seen.size() == 1)
+	_check(g._bug_sending.is_empty() and g._saved_bugs() == [key], "school: a report that arrived takes nothing with it")
+	g._process(1.1)
+	_check(g._bug_sending.is_empty(), "school: still waiting")
+	g.school.restricted = false
+	g._process(1.1)
+	conn = await _wait_request("/public/bugs")
+	_check(conn != null and str(conn.req.headers.get("idempotency-key")) == key, "school: sent afterwards with the same key")
+	_respond(conn, 201, '{"data":{"bug_uid":"bug-6"}}')
+	await _until(func(): return seen.size() == 2)
+	g._process(1.1)
+	_check(seen == ["sent:bug-5", "sent:bug-6"] and g._saved_bugs().is_empty() and g._bug_sending.is_empty(), "school: sent once: %s" % [seen])
 	g.free()
 
 func _form() -> void:

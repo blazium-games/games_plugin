@@ -379,6 +379,8 @@ func _process(delta: float) -> void:
 	if _engine_no_wait <= 0.0:
 		_engine_no_wait = 1.0
 		_follow_engine_no()
+		if _saved_bugs_held:
+			send_saved_bug_reports()
 	_tick_playtime(delta)
 	_tick_refresh(delta)
 	_tick_events(delta)
@@ -993,7 +995,11 @@ func _bug_session_allowed() -> bool:
 
 ## Sends the reports that could not be sent before. It runs by itself when the game starts, after a
 ## sign-in and after a report that went through. A player's report is only sent for that player.
+## While Blazium Engine runs for a school or a child, they wait. When that ends, they are sent.
 func send_saved_bug_reports() -> void:
+	_saved_bugs_held = _is_engine_restricted()
+	if _saved_bugs_held:
+		return
 	if OS.get_name() == "Web" or not is_inside_tree() or not _valid_uid(game_uid):
 		return
 	var owner := _bug_owner()
@@ -1021,6 +1027,7 @@ const SAVED_BUG_LIMIT := 5
 const SAVED_BUG_SECONDS := 7 * 24 * 60 * 60
 const MAX_BUG_LOG_BYTES := 512 * 1024
 var _bug_sending := {}
+var _saved_bugs_held := false
 ## The report that was tried last and is neither stored nor kept: its text, its sender and its id.
 var _bug_try := {}
 ## True while a bug report signal is about a report that had been waiting on this device.
@@ -1689,13 +1696,18 @@ static var _telling_engine := false
 var _engine_no: Array = []
 var _engine_no_wait := 1.0
 
+## True when Blazium Engine runs for a school or a child.
+func _is_engine_restricted() -> bool:
+	var eng := _engine_analytics_singleton()
+	return eng != null and eng.has_method("is_restricted_session") and bool(eng.call("is_restricted_session"))
+
 ## True when the player said no in Blazium Engine's own consent window, or the engine runs for a school
 ## or a child. It counts whatever the project settings say, until the player says yes through set_consent().
 func _engine_says_no(category: String) -> bool:
 	var eng := _engine_analytics_singleton()
 	if eng == null:
 		return false
-	if eng.has_method("is_restricted_session") and bool(eng.call("is_restricted_session")):
+	if _is_engine_restricted():
 		return true
 	var answer := ""
 	if eng.has_method("get_category_consent"):
@@ -1728,8 +1740,7 @@ func _on_engine_consent_changed(_consent: Variant = null) -> void:
 ## One answer for both: what the player chose in the consent window of Blazium Engine also counts here,
 ## when its words name what this addon sends. The newest answer counts, from the window or set_consent().
 func _take_window_answer() -> bool:
-	var eng := _engine_analytics_singleton()
-	if eng == null or (eng.has_method("is_restricted_session") and bool(eng.call("is_restricted_session"))):
+	if _engine_analytics_singleton() == null or _is_engine_restricted():
 		return false
 	return _analytics.take_window_answer()
 
