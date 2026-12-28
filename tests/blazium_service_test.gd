@@ -104,6 +104,8 @@ func _main() -> void:
 	await _web_without_autoload()
 	await _web_autoload_wins()
 	await _web_own_service_added_later()
+	await _web_own_service_during_list()
+	await _web_first_call_while_paused()
 	await _web_sign_in_without_page()
 	await _web_prompt_sign_in_falls_back()
 	GamesScript.bridge_script = null
@@ -841,6 +843,55 @@ func _web_own_service_added_later() -> void:
 	_check(not is_instance_valid(shared), "own service: the shared one is gone")
 	lobby.free()
 	own.free()
+	await process_frame
+
+func _web_own_service_during_list() -> void:
+	# list_lobbies() makes two calls. The game adds its own service while the first one waits.
+	var fake := _shared_fake()
+	fake.sdk.replies["lobby.config"] = '{"ok":true,"data":{"lobbies":[{"lobby_id":"L1"}]}}'
+	var lobby := WebLobby.new()
+	var lists: Array = []
+	lobby.lobby_list_received.connect(func(rows): lists.append(rows))
+	root.add_child(lobby)
+	lobby._web_list()
+	await _frames(3)
+	var shared := root.get_node("BlaziumSharedBridge")
+	var first = fake.sdk.parked.pop_back()
+	fake.sdk.hold = true
+	var own := _service(fake)
+	own.name = "BlaziumBridge"
+	root.add_child(own)
+	await _frames(2)
+	first.call(['{"ok":true,"data":{"token":"t"}}'])
+	await _frames(3)
+	_check(_methods(fake) == ["lobby.token", "lobby.config"] and is_instance_valid(shared), "own service during a list: the shared one stays for the second call: %s" % [_methods(fake)])
+	if not fake.sdk.parked.is_empty():
+		fake.sdk.parked.pop_back().call([fake.sdk.replies["lobby.config"]])
+	_check(lists == [[{"lobby_id": "L1"}]], "own service during a list: the list arrives: %s" % [lists])
+	await _frames(3)
+	_check(not is_instance_valid(shared), "own service during a list: then the shared one is gone")
+	lobby.free()
+	own.free()
+	await process_frame
+
+func _web_first_call_while_paused() -> void:
+	# The bridge looks for the page for a moment. That has to end while the game is paused.
+	var fake := _shared_fake()
+	fake.present = false
+	var lobby := WebLobby.new()
+	var seen := _heard(lobby)
+	root.add_child(lobby)
+	paused = true
+	lobby.create_lobby("", "")
+	await _frames(3)
+	root.get_node("BlaziumSharedBridge").init_timeout = 0.05
+	var until := Time.get_ticks_msec() + 3000
+	while seen.is_empty() and Time.get_ticks_msec() < until:
+		await process_frame
+	paused = false
+	_check(seen.size() == 1 and seen[0][0] == "failed", "paused: a call on a page without the SDK gets its answer: %s" % [seen])
+	lobby.free()
+	root.get_node("BlaziumSharedBridge").free()
 	await process_frame
 
 func _web_sign_in_without_page() -> void:

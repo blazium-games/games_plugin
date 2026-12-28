@@ -14,6 +14,9 @@ extends Node
 ##   BlaziumBridge="*res://addons/blazium_games/blazium_service.gd"
 ## The addon then uses yours. The plugin does not manage autoloads.
 ##
+## The page keeps one event listener, and this node registers itself there. So do not call
+## window.Blazium.godotOnEvent yourself: the later listener replaces the earlier one. Use the signals below.
+##
 ## Startup: wait for `initialized`. It fires once, with ok = true and the init payload when the SDK
 ## answered, or with ok = false and {} when there is no SDK (desktop) or it did not answer within
 ## `init_timeout` seconds (3 by default). After a timeout the bridge stays off, so every call is a no-op.
@@ -174,8 +177,8 @@ func call_service(method: String, params := {}, timeout := 0.0) -> Dictionary:
 	_busy += 1
 	var result := await _call_page(method, params, timeout)
 	_busy -= 1
-	if _retired and _busy == 0:
-		queue_free()
+	if _retired:
+		_go_when_idle.call_deferred()
 	return result
 
 func _call_page(method: String, params, timeout: float) -> Dictionary:
@@ -203,6 +206,10 @@ func _make_way(bridge: Node) -> void:
 	_retired = true
 	remove_from_group(GamesScript.BRIDGE_GROUP)
 	get_tree().call_group("blazium_lobby", "_move_to_bridge", bridge)
+	_go_when_idle.call_deferred()
+
+## Deferred, because the one who got an answer may ask again at once, as list_lobbies() does.
+func _go_when_idle() -> void:
 	if _busy == 0:
 		queue_free()
 

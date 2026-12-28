@@ -298,6 +298,8 @@ static func open_web_bridge(node: Node) -> Node:
 	var made: Node = script.new()
 	made.name = "BlaziumSharedBridge"
 	made.shared = true
+	# A paused game waits for the page too.
+	made.process_mode = Node.PROCESS_MODE_ALWAYS
 	root.add_child(made)
 	return made
 
