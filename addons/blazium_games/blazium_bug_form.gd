@@ -179,13 +179,11 @@ func _build(picture: Image) -> void:
 		preview.custom_minimum_size = Vector2(0, 140)
 		preview.modulate.a = 0.25
 		column.add_child(preview)
-		_picture = _check(picture_text, false)
+		_picture = _check(column, picture_text, false)
 		_picture.toggled.connect(func(on: bool) -> void: preview.modulate.a = 1.0 if on else 0.25)
-		column.add_child(_picture)
 	else:
 		_picture = null
-	_details = _check(details_note_text if _extra != "" else details_text, false)
-	column.add_child(_details)
+	_details = _check(column, details_note_text if _extra != "" else details_text, false)
 	_status = _label("")
 	outer.add_child(_status)
 	var row := HBoxContainer.new()
@@ -218,13 +216,41 @@ func _button(text: String, action: Callable) -> Button:
 	button.pressed.connect(action)
 	return button
 
-func _check(text: String, on: bool) -> CheckBox:
+func _check(column: Control, text: String, on: bool) -> CheckBox:
 	var box := CheckBox.new()
-	box.text = text
 	box.button_pressed = on
-	box.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.custom_minimum_size = Vector2(0, 44)
+	if "autowrap_mode" in box:  # From Godot 4.3 on.
+		box.text = text
+		box.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		column.add_child(box)
+		_show_empty_box(box)
+		return box
+	# A long text that cannot wrap would push the form off a small screen.
+	var row := HBoxContainer.new()
+	var words := _label(text)
+	words.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	words.mouse_filter = Control.MOUSE_FILTER_PASS
+	words.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			box.button_pressed = not box.button_pressed)
+	row.add_child(box)
+	row.add_child(words)
+	column.add_child(row)
+	_show_empty_box(box)
 	return box
+
+## The empty box of Godot's default theme is dark on dark. A theme with a box of its own keeps it.
+func _show_empty_box(box: CheckBox) -> void:
+	var icon := box.get_theme_icon("unchecked")
+	if icon != ThemeDB.get_default_theme().get_icon("unchecked", "CheckBox"):
+		return
+	var side := maxi(icon.get_width(), 16)
+	var image := Image.create(side, side, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0.7, 0.7, 0.7))
+	var line := maxi(1, roundi(side / 12.0))
+	image.fill_rect(Rect2i(line, line, side - 2 * line, side - 2 * line), Color(0.1, 0.1, 0.1))
+	box.add_theme_icon_override("unchecked", ImageTexture.create_from_image(image))
 
 ## Tab and the gamepad must be able to leave the text field.
 func _on_message_input(event: InputEvent) -> void:

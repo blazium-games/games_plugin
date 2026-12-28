@@ -57,7 +57,7 @@ func _fit_class_name() -> void:
 	if script != null:
 		script.source_code = fitted
 		script.reload(true)
-	var files := EditorInterface.get_resource_filesystem()
+	var files := get_editor_interface().get_resource_filesystem()
 	if files.is_scanning():
 		await files.filesystem_changed
 	files.update_file(GAMES_SCRIPT)
@@ -146,12 +146,12 @@ func _exit_tree() -> void:
 
 func _ask_mod_kit() -> void:
 	if _kit_dialog == null:
-		_kit_dialog = EditorFileDialog.new()
+		_kit_dialog = ClassDB.instantiate("EditorFileDialog")
 		_kit_dialog.file_mode = EditorFileDialog.FILE_MODE_SAVE_FILE
 		_kit_dialog.access = EditorFileDialog.ACCESS_FILESYSTEM
 		_kit_dialog.add_filter("*.zip", "ZIP")
 		_kit_dialog.file_selected.connect(_write_mod_kit)
-		EditorInterface.get_base_control().add_child(_kit_dialog)
+		get_editor_interface().get_base_control().add_child(_kit_dialog)
 	_kit_dialog.current_file = "mod-kit.zip"
 	_kit_dialog.popup_file_dialog()
 

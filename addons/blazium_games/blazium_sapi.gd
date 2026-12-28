@@ -20,7 +20,7 @@ var channel := ""
 ## Build sent as X-Build-Id, so events a script records can be filtered by build. Empty uses
 ## blazium/game/build_id; with neither, no header is sent.
 var build_id := ""
-## Tries after a 429 or 503 before call_failed is emitted.
+## Tries after a 429, a 503, or a 504 that stands for a 503, before call_failed is emitted.
 var max_retries := 3
 ## Seconds per request.
 var timeout := 15.0
@@ -201,7 +201,7 @@ func _send(req: Dictionary, attempt: int) -> void:
 			_forget_tokens()
 			_send(req, attempt)
 			return
-		if (code == 429 or code == 503) and attempt < max_retries:
+		if _may_retry(code, reply_headers) and attempt < max_retries:
 			_retry(req, attempt, _header(reply_headers, "retry-after").to_float())
 			return
 		var text := raw.get_string_from_utf8()
@@ -220,6 +220,11 @@ func _send(req: Dictionary, attempt: int) -> void:
 	if err != OK:
 		http.queue_free()
 		call_failed.emit(logic, 0, "bad_request", "the request could not be sent", "")
+
+## Our host sends a 504 in place of the service's 503 and names the 503 in a header. Any other 504 can
+## come after the script changed something, so it is not sent again.
+static func _may_retry(code: int, headers: PackedStringArray) -> bool:
+	return code == 429 or code == 503 or (code == 504 and _header(headers, "x-do-orig-status") == "503")
 
 func _retry(req: Dictionary, attempt: int, retry_after: float) -> void:
 	var wait := retry_after if retry_after > 0.0 else 0.5 * pow(2.0, attempt)
