@@ -169,6 +169,29 @@ func _yes_in_the_window() -> void:
 	_check(g._session_active and g._session_agreed, "with automatic sessions the first yes starts one")
 	g.free()
 
+	# A game with a consent screen of its own answers through set_consent().
+	_clean_user_files()
+	g = PlayerGames.new()
+	g.api_base = "http://127.0.0.1:%d/api/v1" % _port
+	g.game_uid = GAME_UID
+	g.analytics_build_id = TEST_BUILD
+	g.persist_session = false
+	g.auto_refresh_config = false
+	g.require_analytics_consent = true
+	g.auto_manage_sessions = true
+	root.add_child(g)
+	_check(not g._session_active and not FileAccess.file_exists(_queue_path()), "own screen: nothing starts before the answer")
+	g.set_consent(false)
+	_check(not g._session_active, "own screen: nothing starts after a no")
+	g.set_consent(true)
+	var began: String = g.get_session_id()
+	await process_frame
+	_check(g._session_active and not g._session_agreed, "own screen: a yes starts the session, without a record of it")
+	g.set_consent(true)
+	await process_frame
+	_check(g.get_session_id() == began and g._launch.pending.map(func(e): return e["event"]) == ["session_start", "boot_ok"], "own screen: only one start: %s" % [g._launch.pending])
+	g.free()
+
 func _signs_of_life() -> void:
 	print("-- signs of life")
 	_clean_user_files()

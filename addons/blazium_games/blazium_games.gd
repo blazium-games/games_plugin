@@ -1497,8 +1497,12 @@ func resolve_build_id(explicit: String = "") -> String:
 ## {"crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 ## Declining "usage" immediately removes the local event queue, install ID file, and local analytics state.
 ## Only BlaziumConsentForm and the window of Blazium Engine also name the record of each play session.
+## With auto_manage_sessions, a yes to "usage" starts the session that could not start before the answer.
 func set_consent(consent: Variant) -> Dictionary:
-	return _set_consent(consent)
+	var updated := _set_consent(consent)
+	if is_node_ready():
+		_start_session_after_yes()
+	return updated
 
 ## Not for games: only the consent window knows which words the player read.
 func _set_consent_from_window(choices: Dictionary) -> Dictionary:
