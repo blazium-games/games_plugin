@@ -17,6 +17,11 @@ assert "_ask_service" in lobby
 create = lobby.split("func create_lobby", 1)[1].split("func join_lobby", 1)[0]
 join = lobby.split("func join_lobby", 1)[1].split("var _queued_op", 1)[0]
 assert "_connect(" not in create
+# In a browser nothing is created or joined, so nothing may report a lobby.
+for entry in (create, join):
+    assert "lobby_failed.emit.call_deferred" in entry.split('if OS.get_name() == "Web":', 1)[1].split("return", 1)[0]
+web = lobby.split("func _web_list", 1)[1].split("\nfunc ", 1)[0]
+assert "lobby_created.emit" not in web and "lobby_joined.emit" not in web
 assert "_connect(" not in join
 ask = lobby.split("func _ask_service", 1)[1].split("func _lobby_error", 1)[0]
 assert ask.index("hold_ice(true)") < ask.index("http.request")

@@ -100,7 +100,8 @@ func _enter_tree() -> void:
 
 func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> void:
 	if OS.get_name() == "Web":
-		_web_lobby("create", lobby_type)
+		# The page has no call that creates a lobby. Deferred, so that a game can await lobby_failed after the call.
+		lobby_failed.emit.call_deferred("A browser build cannot create a lobby yet")
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
@@ -121,7 +122,8 @@ func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> 
 
 func join_lobby(jwt: String, lobby_id: String, options: Dictionary = {}) -> void:
 	if OS.get_name() == "Web":
-		_web_lobby("join", lobby_id)
+		# Nor one that joins a lobby. A token alone is not a seat.
+		lobby_failed.emit.call_deferred("A browser build cannot join a lobby yet")
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
@@ -149,7 +151,7 @@ func subscribe_lobbies(jwt: String = "") -> void:
 
 func _listing(op: String, jwt: String) -> void:
 	if OS.get_name() == "Web":
-		_web_lobby("list", "")
+		_web_list()
 		return
 	if is_open():
 		_send(op, {})
@@ -503,7 +505,7 @@ func _reply_error(message: Dictionary) -> Array:
 		reason = "Lobby request failed"
 	return [str(err.get("code", "")), reason]
 
-func _web_lobby(kind: String, id: String) -> void:
+func _web_list() -> void:
 	if not is_inside_tree():
 		lobby_failed.emit("NO_HOST")
 		return
@@ -516,17 +518,12 @@ func _web_lobby(kind: String, id: String) -> void:
 		var err = res.get("error", {})
 		lobby_failed.emit(str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST")
 		return
-	if kind == "create":
-		lobby_created.emit(id)
-	elif kind == "join":
-		lobby_joined.emit(id)
-	else:
-		var listed: Dictionary = await bridge.call_service("lobby.config", {})
-		var rows: Array = []
-		var data = listed.get("data", {})
-		if typeof(data) == TYPE_DICTIONARY and typeof(data.get("lobbies", null)) == TYPE_ARRAY:
-			rows = data["lobbies"]
-		lobby_list_received.emit(rows)
+	var listed: Dictionary = await bridge.call_service("lobby.config", {})
+	var rows: Array = []
+	var data = listed.get("data", {})
+	if typeof(data) == TYPE_DICTIONARY and typeof(data.get("lobbies", null)) == TYPE_ARRAY:
+		rows = data["lobbies"]
+	lobby_list_received.emit(rows)
 
 func leave_lobby() -> void:
 	if OS.get_name() == "Web":

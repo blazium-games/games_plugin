@@ -1,8 +1,8 @@
 class_name BlaziumConsentForm
 extends CanvasLayer
 
-## The consent window for games made with the official Godot. It has the same words as the
-## TelemetryConsentDialog of Blazium Engine. Put it anywhere in the scene tree and call open():
+## The consent window for games made with the official Godot. It names what this game can send: without a
+## crash reporter it promises no crash dump. Put it anywhere in the scene tree and call open():
 ##
 ##   var form := BlaziumConsentForm.new()
 ##   form.privacy_policy_url = "https://example.com/privacy"
@@ -20,14 +20,19 @@ signal cancelled
 
 const AnalyticsHelper := preload("res://addons/blazium_games/blazium_analytics.gd")
 
-## The approved words, the same as in Blazium Engine. When one covers more than before, raise
-## AnalyticsHelper.WINDOW_TEXT together with the engine.
+## The approved words. When one covers more than before, raise AnalyticsHelper.WINDOW_TEXT together with
+## the engine. What a crash report holds depends on who makes it, see texts().
 const TEXTS := {
-	"crashes": ["Crash reports", "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed."],
-	"errors": ["Script errors", "Send script error reports and recent scene context when an unhandled error occurs."],
+	"crashes": ["Crash reports", "If the game crashed or did not close properly, report it with the last scene, the time, your system and the versions of the game and the engine."],
+	"errors": ["Script errors", "Send script errors: the error text, where in the game's code it happened, the scene, how often and when, your system and the versions of the game and the engine."],
 	"performance": ["Performance metrics", "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session."],
 	"usage": ["Usage & launch health", "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page."],
 }
+## With the crash reporter of the Blazium Games extension for Godot (BlaziumCrash).
+const EXTENSION_CRASHES := "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: processor, graphics card and driver. Also report when the game did not close properly."
+## With the crash reporter of Blazium Engine: the same words as in its TelemetryConsentDialog.
+const ENGINE_CRASHES := "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly."
+const ENGINE_ERRORS := "Send script error reports with the recent scene. They can include the same details about your computer."
 
 @export var form_theme: Theme
 ## Pauses the game while the window is open.
@@ -53,10 +58,20 @@ func is_open() -> bool:
 
 ## True when the player was never asked, or said yes to words that named less than these.
 func should_ask(games: Node) -> bool:
-	if not games.is_consent_set():
+	if not games.is_consent_set() or games.is_crash_answer_too_short():
 		return true
 	var consent: Dictionary = games.get_consent()
 	return TEXTS.keys().any(func(cat: String) -> bool: return bool(consent[cat]) and games.get_consent_text_version(cat) < AnalyticsHelper.WINDOW_TEXT)
+
+## The words for each category in this game: [name, description].
+static func texts(crash_reporter: String) -> Dictionary:
+	var words := TEXTS.duplicate(true)
+	if crash_reporter == "engine":
+		words["crashes"][1] = ENGINE_CRASHES
+		words["errors"][1] = ENGINE_ERRORS
+	elif crash_reporter == "extension":
+		words["crashes"][1] = EXTENSION_CRASHES
+	return words
 
 ## Opens the window. games is the BlaziumGames node that keeps the answer. Set from_settings when the
 ## player opened it from your settings menu: then it can be closed without an answer.
@@ -146,15 +161,16 @@ func _build() -> void:
 	column.add_child(_label(intro_text))
 	column.add_child(HSeparator.new())
 	var now: Dictionary = _games.get_consent()
-	for cat in TEXTS:
+	var words := texts(_games.get_crash_reporter())
+	for cat in words:
 		var toggle := CheckButton.new()
-		toggle.text = TEXTS[cat][0]
+		toggle.text = words[cat][0]
 		if "autowrap_mode" in toggle:  # From Godot 4.3 on.
 			toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		toggle.custom_minimum_size = Vector2(0, 44)
 		toggle.button_pressed = bool(now.get(cat, false))
 		column.add_child(toggle)
-		column.add_child(_label(TEXTS[cat][1]))
+		column.add_child(_label(words[cat][1]))
 		_toggles[cat] = toggle
 	var url := privacy_policy_url.strip_edges()
 	if url.begins_with("https://") or url.begins_with("http://"):
