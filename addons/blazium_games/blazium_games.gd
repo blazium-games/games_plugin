@@ -268,11 +268,46 @@ func _end_account_session() -> void:
 	tree.call_group("blazium_lobby", "forget_session")
 	tree.call_group("blazium_ice", "forget_session")
 
+const BRIDGE_PATH := "/root/BlaziumBridge"
+const BRIDGE_GROUP := "blazium_service"
+## Set by a test to get a bridge outside a browser.
+static var bridge_script: Script = null
+
+## The node that talks to the page: the autoload BlaziumBridge, another BlaziumService of the game, or the one
+## that open_web_bridge() made. null when there is none.
+static func web_bridge(node: Node) -> Node:
+	if not node.is_inside_tree():
+		return null
+	var named := node.get_node_or_null(BRIDGE_PATH)
+	return named if named != null else node.get_tree().get_first_node_in_group(BRIDGE_GROUP)
+
+## Same, and makes the bridge in a browser when the game has none. All nodes of the addon share it, and it stays
+## until the game ends. Use it with await.
+static func open_web_bridge(node: Node) -> Node:
+	var found := web_bridge(node)
+	if found != null or not node.is_inside_tree() or (OS.get_name() != "Web" and bridge_script == null):
+		return found
+	var root := node.get_tree().root
+	# While the game starts, its autoloads may still be on their way, and the root takes no new child.
+	await node.get_tree().process_frame
+	found = web_bridge(root)
+	if found != null:
+		return found
+	# By path at run time, because the service itself preloads this script.
+	var script: Script = bridge_script if bridge_script != null else load("res://addons/blazium_games/blazium_service.gd")
+	var made: Node = script.new()
+	made.name = "BlaziumSharedBridge"
+	made.shared = true
+	# A paused game waits for the page too.
+	made.process_mode = Node.PROCESS_MODE_ALWAYS
+	root.add_child(made)
+	return made
+
 ## Asks the play page. The browser never holds a login JWT, so player calls go through window.Blazium.
 func _bridge_call(method: String, params: Dictionary = {}) -> Dictionary:
 	if not is_inside_tree():
 		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
-	var bridge = get_node_or_null("/root/BlaziumBridge")
+	var bridge = await open_web_bridge(self)
 	if bridge == null or not bridge.has_method("call_service"):
 		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
 	var res = await bridge.call_service(method, params)
@@ -334,14 +369,16 @@ func _drop_steam_session() -> void:
 	steam_token = ""
 	steam_id = ""
 
+## Not through prompt_sign_in() of the bridge: without a page that one starts this node's sign-in again.
+func _web_sign_in() -> void:
+	var res: Dictionary = await _bridge_call("auth.promptSignIn", {"reason": ""})
+	if not bool(res.get("ok", false)) and _bridge_error(res, "NO_HOST") == "NO_HOST":
+		login_failed.emit("NO_HOST")
+
 func start_login() -> void:
 	if OS.get_name() == "Web":
 		forget_scoped_tokens()
-		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
-		if bridge != null and bridge.has_method("prompt_sign_in"):
-			bridge.prompt_sign_in("")
-		else:
-			login_failed.emit("NO_HOST")
+		_web_sign_in()
 		return
 	_end_account_session()
 	if not _valid_uid(game_uid):
@@ -1323,14 +1360,15 @@ func progress() -> void:
 	))
 	http.request(_api() + "/private/player/progress?game_id=" + game_uid.uri_encode(), ["Authorization: Bearer " + token], HTTPClient.METHOD_GET)
 
+func _web_presence(status: String) -> void:
+	var res: Dictionary = await _bridge_call("social.setPresence", {"status": status})
+	if not bool(res.get("ok", false)) and _bridge_error(res, "NO_HOST") == "NO_HOST":
+		progress_failed.emit("NO_HOST")
+
 ## Sets this player's status when presence_writers includes client. A lobby signature is not sent.
 func set_presence(status: String) -> void:
 	if OS.get_name() == "Web":
-		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
-		if bridge != null and bridge.has_method("call_service"):
-			bridge.call_service("social.setPresence", {"status": status})
-		else:
-			progress_failed.emit("NO_HOST")
+		_web_presence(status)
 		return
 	if jwt == "" or not _valid_uid(game_uid):
 		progress_failed.emit("Sign in before setting presence")
@@ -3059,6 +3097,8 @@ func _resolve_web_build_id() -> String:
 					return b
 	return ""
 
+## Only the autoload counts here. A bridge that the addon made itself does not change how launches are reported:
+## a game without the autoload keeps sending them without the player's account.
 func _has_web_bridge() -> bool:
 	if not _is_web_platform() or not is_inside_tree():
 		return false
@@ -3228,9 +3268,7 @@ func _cancel_launch_request() -> void:
 ## The lobby host signs the notice. A caller cannot claim the scripted_lobby writer without that signature.
 func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0, notice_sig: String = "") -> void:
 	if OS.get_name() == "Web":
-		var bridge = get_node_or_null("/root/BlaziumBridge") if is_inside_tree() else null
-		if bridge != null and bridge.has_method("call_service"):
-			bridge.call_service("social.setPresence", {"status": status, "lobby_id": lobby_id})
+		_bridge_call("social.setPresence", {"status": status, "lobby_id": lobby_id})
 		return
 	if jwt == "" or not _valid_uid(game_uid) or notice_sig == "":
 		return

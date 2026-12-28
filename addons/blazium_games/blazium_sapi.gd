@@ -247,7 +247,7 @@ func _invoke_web(logic: String, args: Dictionary, opts: Dictionary) -> void:
 	if not is_inside_tree():
 		call_failed.emit(logic, 0, "NO_HOST", "no Blazium host is available", "")
 		return
-	var bridge = get_node_or_null("/root/BlaziumBridge")
+	var bridge = await GamesScript.open_web_bridge(self)
 	if bridge == null or not bridge.has_method("call_service"):
 		call_failed.emit(logic, 0, "NO_HOST", "no Blazium host is available", "")
 		return

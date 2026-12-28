@@ -97,6 +97,8 @@ var _pending := {}
 var _entering := 0
 ## How often leave_lobby was called. A create or join from before it is over.
 var _left := 0
+## The bridge whose lobby messages this node hears.
+var _page = null
 ## BlaziumGames.session_epoch when the current admit was asked for. An admit reply, socket or ticket
 ## from an older epoch belongs to an account that is no longer signed in.
 var _epoch := -1
@@ -179,6 +181,8 @@ func _listing(op: String, jwt: String) -> void:
 ## Makes or joins a lobby through the page. Called deferred, so that a game can await a signal after the call.
 ## It ends without a signal when the game left meanwhile or another player signed in.
 func _enter_page(method: String, params: Dictionary, left: int) -> void:
+	# First, so that a game that leaves while the bridge is made has not asked the page yet.
+	await GamesScript.open_web_bridge(self)
 	if left != _left:
 		return
 	var epoch := GamesScript.session_epoch
@@ -247,19 +251,36 @@ func _remember(request_id: String, op: String, action_id: String) -> void:
 	if _pending.size() > 64:
 		_pending.erase(_pending.keys()[0])
 
+## Hears the lobby messages of one bridge only.
+func _listen(bridge: Node) -> void:
+	if is_instance_valid(_page):
+		if _page == bridge:
+			return
+		if _page.has_signal("lobby_message"):
+			_page.lobby_message.disconnect(_on_page_message)
+		if _page.has_signal("lobby_closed"):
+			_page.lobby_closed.disconnect(_on_page_closed)
+	_page = bridge
+	if bridge.has_signal("lobby_message"):
+		bridge.lobby_message.connect(_on_page_message)
+	if bridge.has_signal("lobby_closed"):
+		bridge.lobby_closed.connect(_on_page_closed)
+
+## The game added its own BlaziumService after the addon had made one.
+func _move_to_bridge(bridge: Node) -> void:
+	if _page != null:
+		_listen(bridge)
+
 func _page_call(method: String, params: Dictionary = {}, timeout := 0.0) -> Dictionary:
 	if not is_inside_tree():
 		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
-	var bridge = get_node_or_null("/root/BlaziumBridge")
+	var bridge = await GamesScript.open_web_bridge(self)
 	if bridge == null or not bridge.has_method("call_service"):
 		return {"ok": false, "error": {"code": "NO_HOST", "message": "NO_HOST"}}
 	if _epoch != GamesScript.session_epoch:
 		forget_session()
 		_epoch = GamesScript.session_epoch
-	if bridge.has_signal("lobby_message") and not bridge.lobby_message.is_connected(_on_page_message):
-		bridge.lobby_message.connect(_on_page_message)
-	if bridge.has_signal("lobby_closed") and not bridge.lobby_closed.is_connected(_on_page_closed):
-		bridge.lobby_closed.connect(_on_page_closed)
+	_listen(bridge)
 	var res = await bridge.call_service(method, params, timeout)
 	return res if typeof(res) == TYPE_DICTIONARY else {"ok": false, "error": {"code": "SERVER_ERROR", "message": "SERVER_ERROR"}}
 
@@ -614,7 +635,7 @@ func _web_list() -> void:
 	if not is_inside_tree():
 		lobby_failed.emit("NO_HOST")
 		return
-	var bridge = get_node_or_null("/root/BlaziumBridge")
+	var bridge = await GamesScript.open_web_bridge(self)
 	if bridge == null or not bridge.has_method("call_service"):
 		lobby_failed.emit("NO_HOST")
 		return
@@ -635,7 +656,7 @@ func leave_lobby() -> void:
 	if _is_web():
 		_left += 1
 		if is_inside_tree():
-			var bridge = get_node_or_null("/root/BlaziumBridge")
+			var bridge = GamesScript.web_bridge(self)
 			if bridge != null and bridge.has_method("call_service"):
 				bridge.call_service("lobby.forget", {})
 		forget_session()
