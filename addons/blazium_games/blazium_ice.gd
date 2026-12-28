@@ -105,7 +105,7 @@ func _on_ice(result: int, code: int, _headers: PackedStringArray, body: PackedBy
 		ice_servers = []
 		ice_denied.emit()
 		return
-	var parsed = JSON.parse_string(body.get_string_from_utf8())
+	var parsed = GamesScript.read_json(body)
 	if typeof(parsed) != TYPE_DICTIONARY or not parsed.has("ice_servers"):
 		ice_servers = []
 		ice_denied.emit()

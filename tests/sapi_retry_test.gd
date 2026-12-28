@@ -16,6 +16,8 @@ var failures := 0
 var server := TCPServer.new()
 var conns: Array = []
 var status := ""
+var body := "{}"
+var messages: Array = []
 var keys: Array = []
 var outcome: Array = []
 
@@ -40,7 +42,7 @@ func _process(_delta: float) -> bool:
 		for line in str(conn["text"]).split("\r\n"):
 			if line.to_lower().begins_with("idempotency-key:"):
 				keys.append(line)
-		peer.put_data(("HTTP/1.1 " + status + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").to_utf8_buffer())
+		peer.put_data(("HTTP/1.1 " + status + "\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % [body.length(), body]).to_utf8_buffer())
 		conns.erase(conn)
 	return false
 
@@ -62,7 +64,9 @@ func _main() -> void:
 	var sapi := LocalSapi.new()
 	sapi.local = "http://127.0.0.1:%d" % server.get_local_port()
 	sapi.max_retries = 2
-	sapi.call_failed.connect(func(_logic, code, _key, _message, _request_id) -> void: outcome.append(code))
+	sapi.call_failed.connect(func(_logic, code, _key, message, _request_id) -> void:
+		outcome.append(code)
+		messages.append(message))
 	sapi.call_completed.connect(func(_logic, code, _data, _request_id) -> void: outcome.append(code))
 	root.add_child(sapi)
 
@@ -75,6 +79,10 @@ func _main() -> void:
 	_check(keys.size() == 1 and outcome == [504], "a 504 of the host is sent once, %d requests" % keys.size())
 	await _call(sapi, "504 Gateway Timeout\r\nx-do-orig-status: 504")
 	_check(keys.size() == 1 and outcome == [504], "a 504 of the service is sent once, %d requests" % keys.size())
+	body = "<!DOCTYPE html><html><body>upstream timeout</body></html>"
+	messages.clear()
+	await _call(sapi, "504 Gateway Timeout\r\nContent-Type: text/html")
+	_check(keys.size() == 1 and outcome == [504] and messages == ["the answer (HTTP 504) was not from the Scripted API"], "a web page in place of an answer gives a clear message: %s" % [messages])
 	sapi.queue_free()
 	server.stop()
 	quit(1 if failures > 0 else 0)

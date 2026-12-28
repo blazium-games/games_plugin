@@ -283,7 +283,8 @@ func _finish(rows: Array, code: int, raw: PackedByteArray) -> void:
 	_retry = RETRY_SEC
 	_wait = 1.0
 	if OS.is_debug_build():
-		var parsed: Variant = JSON.parse_string(raw.get_string_from_utf8())
+		var parser := JSON.new()
+		var parsed: Variant = parser.data if parser.parse(raw.get_string_from_utf8()) == OK else null
 		if typeof(parsed) == TYPE_DICTIONARY:
 			if code != 202:
 				_warn("was refused with %d: %s" % [code, str(parsed.get("message", parsed.get("error", "")))])

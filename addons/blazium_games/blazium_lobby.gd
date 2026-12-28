@@ -79,6 +79,7 @@ var _game_uid := ""
 var _inflight_id := ""
 var _inflight_op := ""
 var _announced_join := ""
+var _announced_create := ""
 ## The lobby this socket sits in, from the create or join reply.
 var _lobby_id := ""
 var _peer_id := ""
@@ -312,7 +313,7 @@ func _ask_service(jwt: String, path: String, body: Dictionary) -> void:
 		if epoch != GamesScript.session_epoch:
 			http.queue_free()
 			return
-		var parsed = JSON.parse_string(raw.get_string_from_utf8())
+		var parsed = GamesScript.read_json(raw)
 		if result != HTTPRequest.RESULT_SUCCESS or (code != 200 and code != 202):
 			_queued_op = ""
 			_queued_payload = {}
@@ -437,9 +438,9 @@ func _on_message(message: Dictionary) -> void:
 			_inflight_id = ""
 			_inflight_op = ""
 			if payload.has("lobby_id"):
-				_lobby_id = str(payload["lobby_id"])
-				lobby_created.emit(str(payload["lobby_id"]))
-			seated.emit(_peers(payload))
+				_announce_created(payload)
+			else:
+				seated.emit(_peers(payload))
 			return
 		if payload.has("peers"):
 			seated.emit(_peers(payload))
@@ -451,15 +452,24 @@ func _on_message(message: Dictionary) -> void:
 			_announced_join = joined_id
 			lobby_joined.emit(joined_id)
 		seated.emit(_peers(payload))
+	elif op == "lobby_created" and payload.has("lobby_id"):
+		_announce_created(payload)
 	elif op == "seated" or op == "lobby_created" or payload.has("peers"):
-		if op == "lobby_created" and payload.has("lobby_id"):
-			_lobby_id = str(payload["lobby_id"])
-			lobby_created.emit(str(payload["lobby_id"]))
 		seated.emit(_peers(payload))
 	elif message.has("ok") and message.get("ok") == false:
 		lobby_failed.emit(_reply_error(message)[1])
 	elif op != "" and not message.has("ok"):
 		lobby_event.emit(op, payload)
+
+## The server answers create_lobby and then also sends lobby_created. The game hears of a new lobby once.
+func _announce_created(payload: Dictionary) -> void:
+	var created_id := str(payload["lobby_id"])
+	if created_id == _announced_create:
+		return
+	_announced_create = created_id
+	_lobby_id = created_id
+	lobby_created.emit(created_id)
+	seated.emit(_peers(payload))
 
 ## Hands a reply to the signal for the request that asked for it. false lets _on_message handle it.
 func _route_reply(asked: Dictionary, message: Dictionary, payload: Dictionary) -> bool:
@@ -539,6 +549,7 @@ func leave_lobby() -> void:
 	_inflight_id = ""
 	_inflight_op = ""
 	_announced_join = ""
+	_announced_create = ""
 	_lobby_id = ""
 	_pending.clear()
 	if was_in:
@@ -560,6 +571,7 @@ func forget_session() -> void:
 	_inflight_id = ""
 	_inflight_op = ""
 	_announced_join = ""
+	_announced_create = ""
 	_lobby_id = ""
 	_peer_id = ""
 	_pending.clear()
