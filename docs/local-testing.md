@@ -1,6 +1,6 @@
 # Local testing
 
-`games_plugin` is pure GDScript (Godot 4.3+). It has no binary and does not load the native library.
+`games_plugin` is pure GDScript (Godot 4.1+). It has no binary and does not load the native library.
 
 Copy `addons/blazium_games` into a Godot project, enable the plugin, and set `blazium/game/game_uid` to the game id. You can also open `examples/analytics_demo.tscn` to exercise the analytics, session, and consent helpers interactively.
 
@@ -16,7 +16,7 @@ python tests/class_name_contract_test.py
 
 ## Headless Godot / Blazium tests
 
-Run from this repository root with Godot 4.3+ or Blazium Engine:
+Run from this repository root with Godot 4.3+ or Blazium Engine. Godot 4.1 and 4.2 have no `--import`: use `--editor --quit-after 200` in its place, or `python3 tests/run_engine_tests.py <engine>`, which picks the right one:
 
 ```sh
 godot --headless --path . --import --quit
