@@ -35,8 +35,9 @@ const VALUES: Array[String] = [
 ]
 
 ## The value of a start option without "=", such as --password abc, also as an item of a printed list. Not the next option.
-const OPTIONS := "(?i)((?:^|[^\\w\\-])--?(?:[a-z0-9]+[_\\-])*(?:password|passwd|passphrase|pwd|secret|token|key|credentials?|cookie|otp)[\"']?(?:[ \\t]*[=,][ \\t]*|[ \\t]+))" \
-	+ "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|-?[^\\s\"',\\-][^\\s\"',]*)"
+## A comma without a space after it belongs to the value. A quote that nobody closes hides the rest of the line.
+const OPTIONS := "(?i)((?:^|[^\\w\\-])--?(?:[a-z0-9]+[_\\-])*(?:password|passwd|passphrase|pwd|secret|token|key|credentials?|cookie|otp)[\"']?(?:[ \\t]*[=,][ \\t]*|:(?=\\S)|[ \\t]+))" \
+	+ "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[\"'][^\\r\\n]*|-?[^\\s\"',\\-](?:[^\\s\"',]|,(?![\\s\"']|--))*)"
 
 ## They name nobody, and stand in "user://" and "/root/Main". A log that the game hands over keeps them.
 const NO_NAMES: Array[String] = ["root", "user", "localhost"]
