@@ -232,8 +232,17 @@ func _form() -> void:
 			break
 		fields.append(line.get_slice(": ", 0))
 	_check(fields == ["scene", "time", "engine", "system", "window", "language"], "form: only these details are sent: %s" % [fields])
-	_check(fields.all(func(field: String) -> bool: return form._details.text.contains(field)), "form: the tick box names every detail")
-	_check(form._details.text == form.details_note_text and form.details_note_text.contains("a note from the game") and form.details_text.contains("operating system and its version") and form.details_note_text.contains("operating system and its version") and not form.details_text.contains("note"), "form: the tick box names the text of the game")
+	# Before Godot 4.3 the words stand beside the box, because a tick box cannot wrap them there.
+	var words: String = form._details.text
+	if words == "":
+		words = form._details.get_parent().get_child(1).text
+	_check(fields.all(func(field: String) -> bool: return words.contains(field)), "form: the tick box names every detail")
+	form._root.size = Vector2(360, 640)
+	await process_frame
+	await process_frame
+	var panel: Control = form._root.get_child(1)
+	_check(panel.position.x >= 0.0 and panel.position.x + panel.size.x <= 360.0, "form: it fits into a narrow window: %s, %s" % [panel.position, panel.size])
+	_check(words == form.details_note_text and form.details_note_text.contains("a note from the game") and form.details_text.contains("operating system and its version") and form.details_note_text.contains("operating system and its version") and not form.details_text.contains("note"), "form: the tick box names the text of the game")
 	form._details.button_pressed = true
 	form._send.pressed.emit()
 	conn = await _wait_request("/bugs")
@@ -269,7 +278,7 @@ func _log_text() -> void:
 		out.close()
 	var safe := func(what: String, content: String) -> void:
 		for value in ["ann", "opensesame", "open sesame", "a1b2c3d4e5", "Invented", "203.0.113", "eyJ", "76561190", "fe23", "0a-1b", "Zq8X", "560.94"]:
-			_check(not content.containsn(value), "log: %s holds %s" % [what, value])
+			_check(content.findn(value) < 0, "log: %s holds %s" % [what, value])
 
 	save.call(boot + mark + game)
 	_check(text.end(file, 0, homes, names) == game, "log: a short log has only the lines of the game, unchanged")
@@ -298,7 +307,7 @@ func _log_text() -> void:
 	# The log of this very run, when the project writes one.
 	got = text.last_lines()
 	for name in text.names():
-		_check(name.strip_edges().length() < 2 or not got.containsn(name.strip_edges()), "log: the log of this run names the computer, the user or the hardware")
+		_check(name.strip_edges().length() < 2 or got.findn(name.strip_edges()) < 0, "log: the log of this run names the computer, the user or the hardware")
 
 func _until(cond: Callable) -> void:
 	var start := Time.get_ticks_msec()

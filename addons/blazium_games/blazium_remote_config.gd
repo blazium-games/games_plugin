@@ -1,6 +1,6 @@
 extends RefCounted
 ## Local persistent cache, typed getters, and request helpers for Blazium Remote Config.
-## Works on Windows, Linux, macOS, Web, Android, and iOS (stock Godot 4.3+ and Blazium Engine).
+## Works on Windows, Linux, macOS, Web, Android, and iOS (stock Godot 4.1+ and Blazium Engine).
 ## Remote config is not analytics: it never requires analytics consent and never writes
 ## user tokens, user IDs, device IDs, or install IDs to disk.
 

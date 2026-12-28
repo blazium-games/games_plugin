@@ -149,7 +149,8 @@ func _build() -> void:
 	for cat in TEXTS:
 		var toggle := CheckButton.new()
 		toggle.text = TEXTS[cat][0]
-		toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		if "autowrap_mode" in toggle:  # From Godot 4.3 on.
+			toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		toggle.custom_minimum_size = Vector2(0, 44)
 		toggle.button_pressed = bool(now.get(cat, false))
 		column.add_child(toggle)

@@ -77,7 +77,7 @@ get_json_body = rc.split("func get_json(", 1)[1].split("func apply_response(", 1
 assert "TYPE_DICTIONARY" in get_json_body and "TYPE_ARRAY" in get_json_body
 assert "duplicate(true)" in get_json_body
 
-# ---- Stock Godot 4.3+ compatibility ----
+# ---- Stock Godot 4.1+ compatibility ----
 for pat in (r"\bDictionary\s*\[", r"@export_tool_button\b", r"\bOS\.add_logger\b", r"\bextends\s+Logger\b"):
     assert re.search(pat, rc) is None, f"Godot 4.4+ syntax in blazium_remote_config.gd: {pat}"
 

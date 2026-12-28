@@ -43,7 +43,7 @@ jobs:
         run: python tests/sapi_contract_test.py
       - name: Web bridge service contract
         run: python tests/service_contract_test.py
-      - name: Analytics contract and Godot 4.3 compatibility
+      - name: Analytics contract and Godot 4.1 compatibility
         run: python tests/analytics_contract_test.py
       - name: Native class name on Blazium Engine
         run: python tests/class_name_contract_test.py
@@ -102,6 +102,40 @@ jobs:
         run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
       - name: Warning when the player was not asked
         run: python3 tests/consent_warning_test.py "$RUNNER_TEMP/$GODOT"
+      - name: Tests in the engine, without a way to the internet
+        run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$RUNNER_TEMP/$GODOT"
+
+  older-godot:
+    name: Tests in Godot ${{ matrix.godot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # From SHA512-SUMS.txt of each release.
+          - godot: 4.1.4
+            sha512: 147e2fb288cb914227396ca824dd4b9b3c5a927023ed04493f3abf2864411f1de514670e9f42e3efa4d911e24cf14b731482bfcd9aed8311febd04aee2d47d74
+          - godot: 4.2.2
+            sha512: 4c0294f437b97cf14f848d921ed028cb6e100ebbfcf6480f2d50292d001221cf29cda73f0a96a8c0e80b145b65cdbf7e422252dbbe17e79d883753e500306276
+          - godot: "4.3"
+            sha512: fd52bb4ba8acc30ca5accd1c566d470ad7282f891ccc0995dfafabcf92bcf76280ce182bf9d80ebd885f3ed2165d01e1fc3f2928436b15498dfbd98656c2a45a
+    env:
+      GODOT: Godot_v${{ matrix.godot }}-stable_linux.x86_64
+      GODOT_SHA512: ${{ matrix.sha512 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Godot and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/${{ matrix.godot }}-stable/${GODOT}.zip"
+          echo "${GODOT_SHA512}  godot.zip" | sha512sum -c -
+          unzip -q godot.zip
       - name: Tests in the engine, without a way to the internet
         run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$RUNNER_TEMP/$GODOT"
 
