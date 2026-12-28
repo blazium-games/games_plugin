@@ -115,7 +115,7 @@ if reply.ok:
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
 
-In a browser, `create_lobby` and `join_lobby` go through the page that runs your game, and the same signals report the result. The page uses its own sign-in, so the first argument is not used. The player must be signed in: a guest gets `lobby_failed`. The lobby always has the type set for your game.
+In a browser, `create_lobby` and `join_lobby` go through the page that runs your game, and the same signals report the result. The page uses its own sign-in, so the first argument is not used. The player must be signed in: a guest gets `lobby_failed`. The lobby always has the type set for your game. A create or join that still waits ends without a signal when the game calls `leave_lobby` or another player signs in, so do not only `await lobby.lobby_created`. When your lobby script sets a player's presence, a browser game passes it on with one Scripted API call each time.
 
 A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. A `server` token is the exception: your dedicated server accepts it once, so each `request_scoped_token("server")` returns a new one (up to 1.12.1 the same one came back). Ask right before the player joins, at most 30 times a minute. Up to 1.12.3 a signed-in player outside the browser got no token at all, because the addon did not read the answer of the service: update to 1.12.4. Never log or save one.
 

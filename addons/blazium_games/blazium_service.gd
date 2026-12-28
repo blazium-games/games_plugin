@@ -37,6 +37,8 @@ signal audio_host_muted(muted: bool)
 signal lobby_credentials_invalidated
 ## Something the lobby server sent to the page, as it came. BlaziumLobby turns it into its own signals.
 signal lobby_message(message: Dictionary)
+## The page's connection to the lobby server ended by itself. The page says so since web SDK 1.7.1.
+signal lobby_closed
 ## A guest session was merged into the account that just signed in. status: done, pending, skipped or none.
 signal guest_merged(status: String)
 
@@ -511,6 +513,8 @@ func handle_event(event_name: String, data: Dictionary) -> void:
 			lobby_credentials_invalidated.emit()
 		"lobby.message":
 			lobby_message.emit(data)
+		"lobby.closed":
+			lobby_closed.emit()
 
 func _on_auth_changed(info: Dictionary) -> void:
 	# Same effect as a sign-in change: lobby and relay state of the previous account is dropped first.

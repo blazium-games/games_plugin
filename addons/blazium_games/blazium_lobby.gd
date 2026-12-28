@@ -30,8 +30,8 @@ const GamesScript := preload("res://addons/blazium_games/blazium_games.gd")
 
 const LOBBY_URL := "wss://lobby.blazium.online/"
 const API := "https://api.blazium.online/api/v1"
-## Seconds. The page itself gives up after 45 seconds, and the lobby server answers after 30 while it loads a script.
-const PAGE_ENTER_TIMEOUT := 60.0
+## Seconds. The page itself gives up earlier: 10 for the ticket, 45 for the sign-in and 45 for the answer.
+const PAGE_ENTER_TIMEOUT := 120.0
 
 ## Override in a test.
 func _is_web() -> bool:
@@ -95,6 +95,8 @@ var _auth_ok := false
 var _pending := {}
 ## Calls to the page that make or join a lobby and have no answer yet.
 var _entering := 0
+## How often leave_lobby was called. A create or join from before it is over.
+var _left := 0
 ## BlaziumGames.session_epoch when the current admit was asked for. An admit reply, socket or ticket
 ## from an older epoch belongs to an account that is no longer signed in.
 var _epoch := -1
@@ -109,7 +111,7 @@ func _enter_tree() -> void:
 ## In a browser the page is signed in, so jwt is not used, and the lobby always gets the type set for the game.
 func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> void:
 	if _is_web():
-		_enter_page.call_deferred("lobby.create", options)
+		_enter_page.call_deferred("lobby.create", options, _left)
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
@@ -131,7 +133,7 @@ func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> 
 ## In a browser the page is signed in, so jwt is not used.
 func join_lobby(jwt: String, lobby_id: String, options: Dictionary = {}) -> void:
 	if _is_web():
-		_enter_page.call_deferred("lobby.join", {"lobby_id": lobby_id, "password": str(options.get("password", ""))})
+		_enter_page.call_deferred("lobby.join", {"lobby_id": lobby_id, "password": str(options.get("password", ""))}, _left)
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
@@ -175,12 +177,15 @@ func _listing(op: String, jwt: String) -> void:
 	_ask_service(jwt, "/private/lobbies/" + game_uid.uri_encode() + "/join", {"game_uid": game_uid})
 
 ## Makes or joins a lobby through the page. Called deferred, so that a game can await a signal after the call.
-func _enter_page(method: String, params: Dictionary) -> void:
+## It ends without a signal when the game left meanwhile or another player signed in.
+func _enter_page(method: String, params: Dictionary, left: int) -> void:
+	if left != _left:
+		return
 	var epoch := GamesScript.session_epoch
 	_entering += 1
 	var res: Dictionary = await _page_call(method, params, PAGE_ENTER_TIMEOUT)
 	_entering -= 1
-	if epoch != GamesScript.session_epoch:
+	if epoch != GamesScript.session_epoch or left != _left:
 		return
 	if not bool(res.get("ok", false)):
 		var err: Dictionary = res.get("error", {})
@@ -200,7 +205,7 @@ func _enter_page(method: String, params: Dictionary) -> void:
 	seated.emit(_peers(data))
 
 ## What the lobby server sent to the page's socket. The page answers create and join itself, and other requests on
-## the page, such as those of its own scripts, are not this node's.
+## the page, such as those of its own scripts, are not this node's. A lobby that such a script enters is: it is the player's.
 func _on_page_message(message: Dictionary) -> void:
 	if _epoch != GamesScript.session_epoch:
 		return
@@ -208,14 +213,28 @@ func _on_page_message(message: Dictionary) -> void:
 	var payload: Dictionary = raw_payload if typeof(raw_payload) == TYPE_DICTIONARY else {}
 	var op := str(message.get("op", ""))
 	if op == "seated" or op == "joined_lobby" or op == "lobby_created":
-		if _entering > 0 or str(payload.get("lobby_id", _lobby_id)) == _lobby_id:
+		var entered := str(payload.get("lobby_id", ""))
+		if _entering > 0 or entered == "" or entered == _lobby_id:
 			return
+		if op == "seated":
+			# A join that the page no longer waited for.
+			_lobby_id = entered
+			_announced_join = entered
+			lobby_joined.emit(entered)
 	elif message.has("ok"):
 		var id := str(message.get("id", ""))
 		var known := _pending.has(id) or id.begins_with("chat_notif_") or str(payload.get("op", "")) == "authorized"
 		if not known and str(payload.get("state", "")) != "lobby_loading":
 			return
 	_on_message(message)
+
+func _on_page_closed() -> void:
+	if _epoch != GamesScript.session_epoch or _lobby_id == "":
+		return
+	_lobby_id = ""
+	_auth_ok = false
+	_pending.clear()
+	lobby_failed.emit("Connection lost")
 
 ## Remembers a request that the page sent, so that its reply finds the right signal.
 func _expect_reply(res: Dictionary, op: String, action_id: String = "") -> void:
@@ -239,6 +258,7 @@ func _page_call(method: String, params: Dictionary = {}, timeout := 0.0) -> Dict
 		_epoch = GamesScript.session_epoch
 	if bridge.has_signal("lobby_message") and not bridge.lobby_message.is_connected(_on_page_message):
 		bridge.lobby_message.connect(_on_page_message)
+		bridge.lobby_closed.connect(_on_page_closed)
 	var res = await bridge.call_service(method, params, timeout)
 	return res if typeof(res) == TYPE_DICTIONARY else {"ok": false, "error": {"code": "SERVER_ERROR", "message": "SERVER_ERROR"}}
 
@@ -254,7 +274,10 @@ func send_action(action_id: String, params: Dictionary = {}) -> String:
 	return _send("game_action", {"action_id": action_id, "params": params}, _lobby_id, action_id)
 
 func _send_action_web(action_id: String, params: Dictionary) -> void:
+	var epoch := GamesScript.session_epoch
 	var res: Dictionary = await _page_call("lobby.send", {"action_id": action_id, "params": params, "lobby": _lobby_id})
+	if epoch != GamesScript.session_epoch:
+		return
 	if not bool(res.get("ok", false)):
 		var err = res.get("error", {})
 		var code := str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST"
@@ -280,7 +303,10 @@ func kick(peer_id: String) -> String:
 ## Says something to everyone in the lobby. The script may filter it with _can_peer_chat.
 func send_chat(message: String, meta: Dictionary = {}) -> void:
 	if _is_web():
+		var epoch := GamesScript.session_epoch
 		var res: Dictionary = await _page_call("lobby.chat", {"message": message, "meta": meta, "lobby": _lobby_id})
+		if epoch != GamesScript.session_epoch:
+			return
 		if not bool(res.get("ok", false)):
 			var err = res.get("error", {})
 			lobby_failed.emit(str(err.get("code", "NO_HOST")) if typeof(err) == TYPE_DICTIONARY else "NO_HOST")
@@ -298,7 +324,10 @@ func send_chat(message: String, meta: Dictionary = {}) -> void:
 ## Reads this lobby's public_data, private_data or tags; lobby_data_received answers.
 func get_lobby_data(keys: Array = ["public_data", "tags"]) -> void:
 	if _is_web():
+		var epoch := GamesScript.session_epoch
 		var res: Dictionary = await _page_call("lobby.data", {"keys": keys, "lobby": _lobby_id})
+		if epoch != GamesScript.session_epoch:
+			return
 		if not bool(res.get("ok", false)):
 			lobby_failed.emit("NO_HOST")
 			return
@@ -597,8 +626,10 @@ func _web_list() -> void:
 		rows = data["lobbies"]
 	lobby_list_received.emit(rows)
 
+## A create or join that still waits ends without a signal of its own: lobby_left is the last one.
 func leave_lobby() -> void:
 	if _is_web():
+		_left += 1
 		if is_inside_tree():
 			var bridge = get_node_or_null("/root/BlaziumBridge")
 			if bridge != null and bridge.has_method("call_service"):

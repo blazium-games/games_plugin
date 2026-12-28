@@ -24,8 +24,11 @@ class FakeSdk:
 	## When true a call is parked in `parked` until the test answers it.
 	var hold := false
 	var parked: Array = []
+	var on_call := Callable()
 	func godotCall(method: String, params_json: String, cb) -> void:
 		calls.append([method, params_json])
+		if on_call.is_valid():
+			on_call.call(method)
 		if hold or not replies.has(method):
 			parked.append(cb)
 			return
@@ -596,12 +599,23 @@ func _web_lobby_node() -> void:
 	_check(seen == [["replied", "move", {"place": "a"}], ["refused", "move", "BUSY", "busy"], ["data", {"public_data": {}}], ["failed", "no"]], "web lobby: replies: %s" % [seen])
 	seen.clear()
 
-	# Leaving, then a join with a password.
+	# The page keeps one seat, as the lobby server does: a second lobby is refused until the page left the first.
+	var seat := {"taken": true}
+	fake.sdk.on_call = func(method: String) -> void:
+		if method == "lobby.forget":
+			seat["taken"] = false
+		elif method == "lobby.join":
+			fake.sdk.replies[method] = '{"ok":false,"error":{"code":"ALREADY_IN_LOBBY","message":"already in a lobby"}}' if seat["taken"] else '{"ok":true,"data":{"lobby_id":"L2","peers":["a","me"]}}'
+			seat["taken"] = true
 	fake.sdk.replies["lobby.forget"] = '{"ok":true,"data":{}}'
+	lobby.join_lobby("", "L2")
+	await process_frame
+	_check(seen == [["failed", "already in a lobby"]] and lobby.current_lobby_id() == "L1", "web lobby: a second lobby is refused: %s" % [seen])
+	seen.clear()
+	# Leaving, then a join with a password.
 	lobby.leave_lobby()
 	_check(seen == [["left"]] and lobby.current_lobby_id() == "" and not lobby.is_open(), "web lobby: leaving forgets the lobby: %s" % [seen])
 	seen.clear()
-	fake.sdk.replies["lobby.join"] = '{"ok":true,"data":{"lobby_id":"L2","peers":["a","me"]}}'
 	lobby.join_lobby("", "L2", {"password": "pw"})
 	await process_frame
 	asked = fake.sdk.calls[fake.sdk.calls.size() - 1]
@@ -609,13 +623,47 @@ func _web_lobby_node() -> void:
 	_check(seen == [["joined", "L2"], ["seated", ["a", "me"]]] and lobby.current_lobby_id() == "L2", "web lobby: joined: %s" % [seen])
 	seen.clear()
 
-	# Another player signs in while a join waits. Nothing of the first one reaches the game.
+	# The connection ends by itself.
+	fake.sdk.emit_event("lobby.closed", {})
+	fake.sdk.emit_event("lobby.closed", {})
+	_check(seen == [["failed", "Connection lost"]] and lobby.current_lobby_id() == "", "web lobby: a lost connection is said once: %s" % [seen])
+	seen.clear()
+
+	# Leaving while a join waits, and in the same frame as the call.
+	fake.sdk.on_call = Callable()
 	fake.sdk.replies.erase("lobby.join")
+	lobby.join_lobby("", "L4")
+	await process_frame
+	var waiting = fake.sdk.parked.pop_back()
+	lobby.leave_lobby()
+	waiting.call(['{"ok":true,"data":{"lobby_id":"L4","peers":[]}}'])
+	var asked_before: int = fake.sdk.calls.size()
+	lobby.join_lobby("", "L5")
+	lobby.leave_lobby()
+	await process_frame
+	_check(fake.sdk.calls.size() == asked_before + 1 and fake.sdk.calls[asked_before][0] == "lobby.forget", "web lobby: a call that was left in the same frame never starts")
+	_check(seen == [["left"], ["left"]] and lobby.current_lobby_id() == "", "web lobby: left stays the last word: %s" % [seen])
+	seen.clear()
+
+	# A seat that comes after the page gave up.
+	said.call({"id": "n8", "op": "seated", "payload": {"lobby_id": "L6", "peers": ["me"]}})
+	_check(seen == [["joined", "L6"], ["seated", ["me"]]] and lobby.current_lobby_id() == "L6", "web lobby: a late seat names its lobby: %s" % [seen])
+	lobby.leave_lobby()
+	seen.clear()
+
+	# Another player signs in while calls wait. Nothing of the first one reaches the game.
+	for method in ["lobby.send", "lobby.chat", "lobby.data"]:
+		fake.sdk.replies.erase(method)
+	lobby.send_action("move", {})
+	lobby.send_chat("hi")
+	lobby.get_lobby_data()
 	lobby.join_lobby("", "L3")
 	await process_frame
 	fake.sdk.emit_event("auth.changed", {"signed_in": true, "user_id": "user-2"})
 	said.call({"id": "n9", "op": "race_start", "payload": {}})
 	fake.sdk.parked.pop_back().call(['{"ok":true,"data":{"lobby_id":"L3","peers":[]}}'])
+	for i in 3:
+		fake.sdk.parked.pop_back().call(['{"ok":false,"error":{"code":"NETWORK"}}'])
 	_check(seen.is_empty() and lobby.current_lobby_id() == "", "web lobby: a new player starts without a lobby: %s" % [seen])
 	lobby.free()
 	svc.free()
