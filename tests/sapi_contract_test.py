@@ -39,7 +39,7 @@ assert "_session_token" not in sapi
 assert '"X-Blazium-Channel: "' in call
 assert '"Idempotency-Key: "' in call
 assert call.index('"Idempotency-Key: "') > call.index('if method != "GET"')
-assert "code == 429 or code == 503" in send
+assert "_may_retry(code, reply_headers) and attempt < max_retries" in send
 assert '"retry-after"' in send
 assert "max_retries" in send
 assert send.index("http.request(") < send.index("if err != OK")
