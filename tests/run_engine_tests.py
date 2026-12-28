@@ -44,7 +44,7 @@ for name in names:
             text, end = late.stdout or b"", "not finished"
         text = text.decode("utf-8", "replace")
         # A script error ends a test early, and the exit code can still be 0.
-        ok = end == "exit 0" and "SCRIPT ERROR" not in text and "FAIL" not in text
+        ok = end == "exit 0" and "SCRIPT ERROR" not in text and "FAIL" not in text and not (name == "sapi_retry_test" and "Parse JSON failed" in text)
         print(f"{'PASS' if ok else 'FAIL'} {name}: {end}, {time.monotonic() - start:.0f} s", flush=True)
         if not ok:
             bad.append(name)
