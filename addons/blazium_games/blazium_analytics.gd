@@ -33,6 +33,8 @@ var _consent := {
 }
 ## Which words the player answered in each category. 0 is an answer that came without a window.
 var _window_text := {"crashes": 0, "errors": 0, "performance": 0, "usage": 0}
+## True when the player answered crash reports in a window that named no crash dump.
+var _crashes_without_dump := false
 ## Categories the player accepted through set_consent() after the last answer in the engine's window,
 ## and the time of the engine's file at that moment. A later answer there changes the file.
 var _newer_yes: Array = []
@@ -70,6 +72,7 @@ func load_consent() -> void:
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = bool(cfg.get_value("consent", cat, false))
 		_window_text[cat] = int(cfg.get_value("window_text", cat, 0))
+	_crashes_without_dump = bool(cfg.get_value("window_text", "crashes_without_dump", false))
 	var newer: Variant = cfg.get_value("engine", "newer_yes", [])
 	_newer_yes = newer if typeof(newer) == TYPE_ARRAY else []
 	_newer_yes_stamp = int(cfg.get_value("engine", "stamp", 0))
@@ -126,7 +129,26 @@ func set_consent(choice: Variant, window_text: Dictionary = {}) -> Dictionary:
 func _answer(category: String, yes: bool, words: int) -> void:
 	if words > 0 or bool(_consent[category]) != yes or not _consent_set:
 		_window_text[category] = words
+		if category == "crashes":
+			_crashes_without_dump = false
 	_consent[category] = yes
+
+## Call it after an answer in a window that named no crash dump.
+func mark_crashes_without_dump() -> void:
+	_crashes_without_dump = true
+	_save_consent()
+
+func is_crashes_without_dump() -> bool:
+	load_consent()
+	return _consent_set and _crashes_without_dump
+
+## A yes to words without a crash dump does not count for one. Returns true when it was taken back.
+func withdraw_short_crash_yes() -> bool:
+	if not is_crashes_without_dump() or not bool(_consent["crashes"]):
+		return false
+	_consent["crashes"] = false
+	_save_consent()
+	return true
 
 func get_window_text(category: String) -> int:
 	load_consent()
@@ -139,6 +161,8 @@ func _save_consent() -> void:
 		cfg.set_value("consent", cat, bool(_consent[cat]))
 		if int(_window_text[cat]) > 0:
 			cfg.set_value("window_text", cat, int(_window_text[cat]))
+	if _crashes_without_dump:
+		cfg.set_value("window_text", "crashes_without_dump", true)
 	if not _newer_yes.is_empty():
 		cfg.set_value("engine", "newer_yes", _newer_yes)
 		cfg.set_value("engine", "stamp", _newer_yes_stamp)
@@ -203,6 +227,7 @@ func reset_consent_file() -> void:
 	_consent_set = false
 	_newer_yes = []
 	_window_answers_seen = -1
+	_crashes_without_dump = false
 	for cat in CONSENT_CATEGORIES:
 		_consent[cat] = false
 		_window_text[cat] = 0

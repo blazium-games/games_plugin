@@ -100,13 +100,16 @@ for path in Path("addons").rglob("*.gd"):
     src = path.read_text(encoding="utf-8")
     assert "get_unique_id" not in src, f"hardware ID read forbidden in {path}"
 
-# ---- The words of the consent window are approved, and the same as in Blazium Engine ----
+# ---- The words of the consent window are approved ----
 form = Path("addons/blazium_games/blazium_consent_form.gd").read_text(encoding="utf-8")
 for words in (
     "Diagnostic & Usage Data",
     "Choose what optional data this game may send to help improve stability and performance. You can change these choices anytime in Settings.",
-    "After a crash, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly.",
-    "Send script error reports with the recent scene and the same details about your computer.",
+    "If the game crashed or did not close properly, report it with the last scene, the time, your system and the versions of the game and the engine.",
+    "Send script errors: the error text, where in the game's code it happened, the scene, how often and when, your system and the versions of the game and the engine.",
+    "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: processor, graphics card and driver. Also report when the game did not close properly.",
+    "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly.",
+    "Send script error reports with the recent scene. They can include the same details about your computer.",
     "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session.",
     "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page.",
 ):

@@ -222,6 +222,9 @@ func _ready() -> void:
 		eng.connect("consent_changed", _on_engine_consent_changed)
 	_take_window_answer()
 	_follow_engine_no()
+	# The player said yes before this game had a crash reporter that sends a crash dump. Ask again first.
+	if get_crash_reporter() == "extension" and _analytics.withdraw_short_crash_yes():
+		Engine.get_singleton("BlaziumCrash").call("reload_consent")
 	if not auto_manage_sessions and ProjectSettings.has_setting("blazium/analytics/auto_sessions"):
 		auto_manage_sessions = bool(ProjectSettings.get_setting("blazium/analytics/auto_sessions", false))
 	if ProjectSettings.has_setting("blazium/config/auto_refresh"):
@@ -1523,8 +1526,23 @@ func _set_consent_from_window(choices: Dictionary) -> Dictionary:
 		build = _session_build_id
 		end_session()
 	var updated := _set_consent(choices, words)
+	if choices.has("crashes") and get_crash_reporter() == "":
+		_analytics.mark_crashes_without_dump()
 	_start_session_after_yes(build)
 	return updated
+
+## Who sends the crash dumps of this game: "engine" is Blazium Engine, "extension" is BlaziumCrash of the
+## Blazium Games extension for Godot, and "" is nobody.
+func get_crash_reporter() -> String:
+	if Engine.has_singleton("CrashReporter"):
+		return "engine" if bool(Engine.get_singleton("CrashReporter").call("is_enabled")) else ""
+	if Engine.has_singleton("BlaziumCrash") and bool(ProjectSettings.get_setting("blazium/crash/enabled", true)):
+		return "extension"
+	return ""
+
+## True when crash dumps can be sent now, and the player answered words that named none.
+func is_crash_answer_too_short() -> bool:
+	return get_crash_reporter() != "" and _analytics.is_crashes_without_dump()
 
 ## True when the player agreed to a record of each play session, in the consent window that names it.
 func is_play_session_agreed() -> bool:
