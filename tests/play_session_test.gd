@@ -173,8 +173,24 @@ func _crash_words() -> void:
 	g.free()
 	g = _reporter_games()
 	_check(g.has_consent("crashes") and not form.should_ask(g), "and stays")
-	g._analytics.set_consent({"crashes": true}, {"crashes": 3})
 	g.free()
+	print("-- a no stays a no when the extension comes later")
+	for from_code in [false, true]:
+		_clean_user_files()
+		ReporterGames.reporter = ""
+		g = _reporter_games()
+		_answer(g, {"crashes": from_code, "errors": true})
+		if from_code: # A yes to the short words, and the no came after the extension took it back.
+			g.free()
+			ReporterGames.reporter = "extension"
+			g = _reporter_games()
+			_check(form.should_ask(g), "the short yes is open")
+			g.set_consent({"crashes": false})
+		g.free()
+		ReporterGames.reporter = "extension"
+		g = _reporter_games()
+		_check(not g.has_consent("crashes") and not g.is_crash_answer_too_short() and not form.should_ask(g), "not asked again after a no, from code: %s" % from_code)
+		g.free()
 	ReporterGames.reporter = ""
 	if not had_extension:
 		Engine.unregister_singleton("BlaziumCrash")

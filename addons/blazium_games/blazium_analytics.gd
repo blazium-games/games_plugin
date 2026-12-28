@@ -33,7 +33,7 @@ var _consent := {
 }
 ## Which words the player answered in each category. 0 is an answer that came without a window.
 var _window_text := {"crashes": 0, "errors": 0, "performance": 0, "usage": 0}
-## True when the player answered crash reports in a window that named no crash dump.
+## True when the player said yes to crash reports in a window that named no crash dump.
 var _crashes_without_dump := false
 ## Categories the player accepted through set_consent() after the last answer in the engine's window,
 ## and the time of the engine's file at that moment. A later answer there changes the file.
@@ -131,9 +131,11 @@ func _answer(category: String, yes: bool, words: int) -> void:
 		_window_text[category] = words
 		if category == "crashes":
 			_crashes_without_dump = false
+	if category == "crashes" and not yes:
+		_crashes_without_dump = false # A no stays a no, whatever its words named.
 	_consent[category] = yes
 
-## Call it after an answer in a window that named no crash dump.
+## Call it after a yes in a window that named no crash dump.
 func mark_crashes_without_dump() -> void:
 	_crashes_without_dump = true
 	_save_consent()

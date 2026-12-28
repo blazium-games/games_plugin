@@ -1526,7 +1526,7 @@ func _set_consent_from_window(choices: Dictionary) -> Dictionary:
 		build = _session_build_id
 		end_session()
 	var updated := _set_consent(choices, words)
-	if choices.has("crashes") and get_crash_reporter() == "":
+	if bool(choices.get("crashes", false)) and get_crash_reporter() == "":
 		_analytics.mark_crashes_without_dump()
 	_start_session_after_yes(build)
 	return updated
