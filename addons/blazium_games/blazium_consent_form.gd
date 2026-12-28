@@ -23,8 +23,8 @@ const AnalyticsHelper := preload("res://addons/blazium_games/blazium_analytics.g
 ## The approved words, the same as in Blazium Engine. When one covers more than before, raise
 ## AnalyticsHelper.WINDOW_TEXT together with the engine.
 const TEXTS := {
-	"crashes": ["Crash reports", "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed."],
-	"errors": ["Script errors", "Send script error reports and recent scene context when an unhandled error occurs."],
+	"crashes": ["Crash reports", "After a crash, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly."],
+	"errors": ["Script errors", "Send script error reports with the recent scene and the same details about your computer."],
 	"performance": ["Performance metrics", "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session."],
 	"usage": ["Usage & launch health", "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page."],
 }

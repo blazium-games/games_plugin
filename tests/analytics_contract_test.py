@@ -105,8 +105,8 @@ form = Path("addons/blazium_games/blazium_consent_form.gd").read_text(encoding="
 for words in (
     "Diagnostic & Usage Data",
     "Choose what optional data this game may send to help improve stability and performance. You can change these choices anytime in Settings.",
-    "Send native crash dumps and redacted log tails after a crash, and report when the game did not close properly, so bugs can be fixed.",
-    "Send script error reports and recent scene context when an unhandled error occurs.",
+    "After a crash, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly.",
+    "Send script error reports with the recent scene and the same details about your computer.",
     "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session.",
     "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page.",
 ):
