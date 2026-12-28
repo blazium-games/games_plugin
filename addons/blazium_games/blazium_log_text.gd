@@ -34,6 +34,14 @@ const VALUES: Array[String] = [
 	"(?i)()(?=[a-z_+=-]*\\d)[\\w+=-]{48,}",
 ]
 
+## The value of a start option without "=", such as --password abc, also as an item of a printed list. Not the next option.
+## A comma without a space after it belongs to the value. A quote that nobody closes hides the rest of the line.
+const OPTIONS := "(?i)((?:^|[^\\w\\-])--?(?:[a-z0-9]+[_\\-])*(?:password|passwd|passphrase|pwd|secret|token|key|credentials?|cookie|otp)[\"']?(?:[ \\t]*[=,][ \\t]*|:(?=\\S)|[ \\t]+))" \
+	+ "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[\"'][^\\r\\n]*|-?[^\\s\"',\\-](?:[^\\s\"',]|,(?![\\s\"']|--))*)"
+
+## They name nobody, and stand in "user://" and "/root/Main". A log that the game hands over keeps them.
+const NO_NAMES: Array[String] = ["root", "user", "localhost"]
+
 static var _start := -1
 
 ## The engine's own log file, or empty when the project writes none.
@@ -62,14 +70,61 @@ static func home() -> Array[String]:
 
 ## The names of this computer, its user and its hardware.
 static func names() -> Array[String]:
-	var found: Array[String] = []
-	for name in ["COMPUTERNAME", "HOSTNAME", "USERNAME", "USER", "LOGNAME", "USERDOMAIN"]:
-		found.append(OS.get_environment(name))
-	if FileAccess.file_exists("/etc/hostname"):
-		found.append(FileAccess.get_file_as_string("/etc/hostname"))
+	var found := people()
 	found.append(RenderingServer.get_video_adapter_name())
 	found.append(OS.get_processor_name())
 	return found
+
+## The names of this computer and its user.
+static func people() -> Array[String]:
+	var found: Array[String] = []
+	for folder in home():
+		var full := folder.strip_edges().replace("\\", "/").trim_suffix("/")
+		# "Data" is the home folder of a sandboxed game on a Mac.
+		if full.rfind("/") > 0 and full.get_file() != "Data":
+			found.append(full.get_file())
+	for name in ["COMPUTERNAME", "HOSTNAME", "USERNAME", "USER", "LOGNAME", "USERDOMAIN"]:
+		found.append(OS.get_environment(name))
+	if FileAccess.file_exists("/etc/hostname"):
+		var host := FileAccess.get_file_as_string("/etc/hostname").strip_edges()
+		found.append(host)
+		found.append(host.get_slice(".", 0))
+	return found
+
+## For a log that the game itself hands over: only the names of the user and the computer, the home folder, and the
+## values of start options such as --password. Every line stays.
+static func clean_names(text: String, homes: Array[String], known: Array[String]) -> String:
+	var rules := _name_rules(homes, known, true)
+	rules.push_front(RegEx.create_from_string(OPTIONS))
+	for rule in rules:
+		if not rule.is_valid():
+			return "" # without the rules no log is sent
+		text = rule.sub(text, "$1...", true)
+	return text
+
+## Whole words only: "sam" stays in "sample". With careful, ordinary words stay too: NO_NAMES, "/root", and a word of
+## two letters in other capitals than the name.
+static func _name_rules(homes: Array[String], known: Array[String], careful: bool) -> Array[RegEx]:
+	var rules: Array[RegEx] = []
+	for folder in homes:
+		var slashes := folder.strip_edges().replace("\\", "/").trim_suffix("/")
+		# A path in JSON has every backslash twice.
+		if slashes.rfind("/") > 0 or (not careful and slashes.length() > 3):
+			var parts := PackedStringArray()
+			for part in slashes.split("/"):
+				parts.append("\\Q" + part + "\\E")
+			rules.append(RegEx.create_from_string("(?i)()" + "[\\\\/]+".join(parts) + "(?![\\p{L}\\p{N}])"))
+	var words: Array[String] = []
+	for name in known:
+		var word := name.strip_edges()
+		if word.length() > 1 and not word in words and not (careful and word.to_lower() in NO_NAMES):
+			words.append(word)
+	# The longest first, so that "sam-pc" goes before "sam".
+	words.sort_custom(func(a: String, b: String) -> bool: return a.length() > b.length())
+	for word in words:
+		var capitals := "" if careful and word.length() == 2 else "(?i)"
+		rules.append(RegEx.create_from_string(capitals + "()(?<![\\p{L}\\p{N}])\\Q" + word + "\\E(?![\\p{L}\\p{N}])"))
+	return rules
 
 ## The last lines after the mark, without what can name a person or open an account.
 static func end(log_path: String, from: int, homes: Array[String], known: Array[String]) -> String:
@@ -90,17 +145,8 @@ static func end(log_path: String, from: int, homes: Array[String], known: Array[
 
 static func clean(text: String, homes: Array[String], known: Array[String]) -> String:
 	var drop := RegEx.create_from_string(LINES)
-	var rules: Array[RegEx] = []
-	for folder in homes:
-		var slashes := folder.replace("\\", "/").trim_suffix("/")
-		if slashes.length() > 3:
-			var parts := PackedStringArray()
-			for part in slashes.split("/"):
-				parts.append("\\Q" + part + "\\E")
-			rules.append(RegEx.create_from_string("(?i)()" + "[\\\\/]".join(parts)))
-	for name in known:
-		if name.strip_edges().length() > 1:
-			rules.append(RegEx.create_from_string("(?i)()(?<![0-9a-z])\\Q" + name.strip_edges() + "\\E(?![0-9a-z])"))
+	var rules := _name_rules(homes, known, false)
+	rules.push_front(RegEx.create_from_string(OPTIONS))
 	for pattern in VALUES:
 		rules.append(RegEx.create_from_string(pattern))
 	if not drop.is_valid() or not rules.all(func(rule: RegEx) -> bool: return rule.is_valid()):

@@ -22,7 +22,7 @@ const HEARTBEAT_SEC := 20.0
 const RUN_GONE_SEC := 50
 
 ## Godot 4.5 added Logger. The class is built at run time because a script that extends it does not
-## load in 4.3 and 4.4.
+## load in 4.1 to 4.4.
 const LOGGER_SOURCE := """extends Logger
 var target: Callable
 func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, backtraces: Array) -> void:

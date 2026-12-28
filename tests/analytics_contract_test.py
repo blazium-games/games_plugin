@@ -138,8 +138,12 @@ assert 'err_code != "AUTH_REQUIRED"' in games
 assert "blazium-build-id" in games
 assert "blazium-app-id" in games
 
-# ---- Stock Godot 4.3+ compatibility across addons/ and examples/ ----
-forbidden_44_plus = [
+# ---- Stock Godot 4.1+ compatibility across addons/ and examples/ ----
+forbidden_newer = [
+    (re.compile(r"\.containsn\("), "String.containsn requires Godot 4.3+"),
+    (re.compile(r"\.get_or_add\("), "Dictionary.get_or_add requires Godot 4.3+"),
+    (re.compile(r"\bOS\.(?:execute_with_pipe|get_process_exit_code)\("), "call it through OS.call after OS.has_method, it requires Godot 4.3+"),
+    (re.compile(r"\bEditorInterface\."), "the EditorInterface singleton requires Godot 4.2+, use get_editor_interface()"),
     (re.compile(r"\bDictionary\s*\["), "typed Dictionary[K, V] requires Godot 4.4+"),
     (re.compile(r"@export_tool_button\b"), "@export_tool_button requires Godot 4.4+"),
     (re.compile(r"\bOS\.add_logger\b"), "OS.add_logger requires Godot 4.5+"),
@@ -149,7 +153,7 @@ forbidden_44_plus = [
 for root in (Path("addons"), Path("examples")):
     for path in root.rglob("*.gd"):
         text = path.read_text(encoding="utf-8")
-        for pat, reason in forbidden_44_plus:
+        for pat, reason in forbidden_newer:
             assert pat.search(text) is None, f"{path}: {reason}"
 
 # ---- Example scene covers every typed call ----
@@ -187,7 +191,7 @@ for call in (
 # ---- README accuracy ----
 assert "posts six launch events in one request" not in readme
 assert "examples/analytics_demo.tscn" in readme
-assert "4.3" in readme
+assert "Godot 4.1 and newer" in readme
 assert ".blazium-build.yml" in readme
 
 print("analytics contract ok")

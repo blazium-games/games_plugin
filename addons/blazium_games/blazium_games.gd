@@ -291,6 +291,10 @@ func _bridge_data(res: Dictionary) -> Dictionary:
 	var data = res.get("data", {})
 	return data if typeof(data) == TYPE_DICTIONARY else {}
 
+## Who is signed in now. A function, because a lambda in Godot 4.1 reads an old value of a static variable.
+func _owner_now() -> Array:
+	return [_login_gen, session_epoch]
+
 ## Called when the page hosting the game switched the account in place (sign-in or sign-out in the
 ## browser) without this node signing anyone in. Ends what the previous account opened, exactly like a
 ## sign-in change: session_epoch moves on, scoped tokens are dropped, and lobby and ICE nodes forget their session.
@@ -463,7 +467,7 @@ func _on_message(message: Dictionary) -> void:
 ## Remember the login between runs. Off by default. The login token is kept only in the operating
 ## system's credential store: the Secret Service keyring (secret-tool) on Linux and BSD, the login
 ## keychain on macOS, and DPAPI for the current user on Windows. Where no such store is reachable (web,
-## Android, iOS, consoles, or a desktop without one) nothing is saved: keep the token in the platform's
+## Android, iOS, consoles, a desktop without one, or Godot 4.1 and 4.2) nothing is saved: keep the token in the platform's
 ## secure storage yourself and call restore_session_from(token).
 var persist_session := false
 ## Refresh when this many seconds are left. The service accepts a refresh at any time while the login is live.
@@ -665,6 +669,8 @@ func _bind_reply(http: HTTPRequest, on_reply: Callable, steam: bool = false) -> 
 func _session_store() -> String:
 	if not _valid_uid(game_uid):
 		return ""
+	if not OS.has_method("execute_with_pipe") or not OS.has_method("get_process_exit_code"):
+		return ""  # Godot 4.1 and 4.2 cannot give a tool its text on stdin.
 	if OS.has_feature("linuxbsd"):
 		return "secret-tool" if _secret_tool() != "" else ""
 	if OS.get_name() == "macOS":
@@ -712,7 +718,7 @@ func _dpapi_entropy() -> String:
 
 ## Hands secret to a credential tool on its stdin, so it never appears in a command line.
 func _pipe_secret(path: String, args: PackedStringArray, secret: String) -> bool:
-	var proc := OS.execute_with_pipe(path, args)
+	var proc: Dictionary = OS.call("execute_with_pipe", path, args)
 	if proc.is_empty():
 		return false
 	var stdio: FileAccess = proc["stdio"]
@@ -730,7 +736,7 @@ func _pipe_secret(path: String, args: PackedStringArray, secret: String) -> bool
 	var stderr = proc.get("stderr", null)
 	if stderr is FileAccess:
 		stderr.close()
-	return ok and OS.get_process_exit_code(pid) == 0
+	return ok and OS.call("get_process_exit_code", pid) == 0
 
 func _save_session() -> void:
 	_forget_legacy_session_file()
@@ -923,6 +929,7 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 ## Files an in-game bug. Uses the Steam session when one is stored, then the Blazium login, and sends a
 ## guest report when nobody is signed in (that needs a build ID the service knows). Empty fields are
 ## filled in for the game. A report the service could not take is kept and sent again later.
+## log_text loses the names of the user and the computer, and the values of start options such as --password.
 func report_bug(message: String, client_version: String = "", os_name: String = "", arch: String = "", log_text: String = "", screenshot_path: String = "", build_id: String = "") -> void:
 	var web := OS.get_name() == "Web"
 	var token := steam_token if steam_token != "" else jwt
@@ -1045,7 +1052,8 @@ func _bug_owner() -> String:
 
 ## The service keeps 512 KiB. The end of a log is what explains a bug, so the start is cut.
 func _bug_log(text: String) -> String:
-	text = _redact_log(text)
+	var log_rules := preload("blazium_log_text.gd")
+	text = _redact_log(log_rules.clean_names(text, log_rules.home(), log_rules.people()))
 	var bytes := text.to_utf8_buffer()
 	if bytes.size() <= MAX_BUG_LOG_BYTES:
 		return text
@@ -1323,10 +1331,10 @@ func set_presence(status: String) -> void:
 	# The status and game belong to the login that asked; a reply after sign-in changes is dropped.
 	var token := jwt
 	var game := game_uid
-	var owner := [_login_gen, session_epoch]
+	var owner := _owner_now()
 	var http := HTTPRequest.new()
 	add_child(http)
-	if owner != [_login_gen, session_epoch]:
+	if owner != _owner_now():
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
@@ -1497,8 +1505,12 @@ func resolve_build_id(explicit: String = "") -> String:
 ## {"crashes": bool, "errors": bool, "performance": bool, "usage": bool}.
 ## Declining "usage" immediately removes the local event queue, install ID file, and local analytics state.
 ## Only BlaziumConsentForm and the window of Blazium Engine also name the record of each play session.
+## With auto_manage_sessions, a yes to "usage" starts the session that could not start before the answer.
 func set_consent(consent: Variant) -> Dictionary:
-	return _set_consent(consent)
+	var updated := _set_consent(consent)
+	if is_node_ready():
+		_start_session_after_yes()
+	return updated
 
 ## Not for games: only the consent window knows which words the player read.
 func _set_consent_from_window(choices: Dictionary) -> Dictionary:
@@ -1908,7 +1920,7 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 		headers.append("If-None-Match: " + etag)
 	_config_fetching = true
 	var target_game := game_uid
-	var login := [_login_gen, session_epoch]
+	var login := _owner_now()
 	var http := HTTPRequest.new()
 	_config_http = http
 	http.timeout = 10.0
@@ -1922,7 +1934,7 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 		_config_fetching = false
 		if target_game != game_uid:
 			return
-		if (rollout_key != "" and rollout_key != _config_rollout_key()) or (token != "" and login != [_login_gen, session_epoch]):
+		if (rollout_key != "" and rollout_key != _config_rollout_key()) or (token != "" and login != _owner_now()):
 			# The player said no while this answer was on its way, or somebody else signed in. It can hold
 			# values of a test or a group, and a request made in the meantime did not start.
 			refresh_config.call_deferred(explicit_build_id)
@@ -1951,13 +1963,13 @@ func _may_ask_for_group() -> bool:
 ## Asks as the signed-in player. Without a token the answer is the one for everybody.
 func _ask_for_group(explicit_build_id: String) -> void:
 	_config_fetching = true
-	var login := [_login_gen, session_epoch]
+	var login := _owner_now()
 	var game := game_uid
 	var token := await _launch_token()
 	_config_fetching = false
 	if not is_inside_tree():
 		return
-	if game != game_uid or login != [_login_gen, session_epoch] or not _may_ask_for_group():
+	if game != game_uid or login != _owner_now() or not _may_ask_for_group():
 		refresh_config.call_deferred(explicit_build_id)
 		return
 	_request_config(explicit_build_id, token, true)
@@ -2694,7 +2706,7 @@ func _flush_signed_in_events() -> void:
 		var web_batch: Array = _slice_signed_in_batch()
 		if web_batch.is_empty():
 			return
-		var web_owner := [_login_gen, session_epoch]
+		var web_owner := _owner_now()
 		var web_request := _signed_in_retry_request_id if _signed_in_retry_request_id != "" else LaunchQueue.new_id()
 		_signed_in_retry_request_id = ""
 		_signed_in_retry_count = 0
@@ -2702,7 +2714,7 @@ func _flush_signed_in_events() -> void:
 		_event_flushing = true
 		var web_res: Dictionary = await _bridge_call("player.events", {"events": web_batch, "request_id": web_request})
 		_event_flushing = false
-		if web_owner != [_login_gen, session_epoch]:
+		if web_owner != _owner_now():
 			return
 		if not bool(web_res.get("ok", false)):
 			var err = web_res.get("error", {})
@@ -2723,14 +2735,14 @@ func _flush_signed_in_events() -> void:
 	_event_queue = _event_queue.slice(batch.size())
 	# Taken before add_child, which can run game code (child_entered_tree) that signs someone else in.
 	var token := jwt
-	var owner := [_login_gen, session_epoch]
+	var owner := _owner_now()
 	var request_id := _signed_in_retry_request_id if _signed_in_retry_request_id != "" else LaunchQueue.new_id()
 	_signed_in_retry_request_id = ""
 	_signed_in_retry_count = 0
 	_event_flushing = true
 	var http := HTTPRequest.new()
 	add_child(http)
-	if owner != [_login_gen, session_epoch]:
+	if owner != _owner_now():
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
@@ -2738,7 +2750,7 @@ func _flush_signed_in_events() -> void:
 		_note_http(code, token)
 		var parsed := _data(raw)
 		if result != HTTPRequest.RESULT_SUCCESS or code == 0 or code >= 500 or code == 429:
-			if owner == [_login_gen, session_epoch]:
+			if owner == _owner_now():
 				_event_queue = batch + _event_queue
 				_signed_in_retry_request_id = request_id
 				_signed_in_retry_count = batch.size()
@@ -2752,7 +2764,7 @@ func _flush_signed_in_events() -> void:
 	var err := http.request(_api() + "/private/player/progress", ["Authorization: Bearer " + token, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify({"game_id": game_uid, "kind": "events", "events": batch, "request_id": request_id}))
 	if err != OK:
 		_event_flushing = false
-		if owner == [_login_gen, session_epoch]:
+		if owner == _owner_now():
 			_event_queue = batch + _event_queue
 			_signed_in_retry_request_id = request_id
 			_signed_in_retry_count = batch.size()
@@ -2847,11 +2859,11 @@ func _is_player_build() -> bool:
 func _launch_token() -> String:
 	if Time.get_ticks_msec() < _launch_token_retry:
 		return ""
-	var gen := [_login_gen, session_epoch]
+	var gen := _owner_now()
 	var reply := await request_scoped_token("events")
 	if bool(reply.get("ok", false)):
 		return str(reply["token"])
-	if gen == [_login_gen, session_epoch]:
+	if gen == _owner_now():
 		_launch_token_retry = Time.get_ticks_msec() + 10 * 60 * 1000
 	return ""
 
@@ -2870,7 +2882,7 @@ func _open_launch_queue() -> bool:
 	return _launch.open_queue(partition)
 
 func _current_launch_request(owner: Array) -> bool:
-	if owner == [_login_gen, session_epoch, game_uid, _launch]:
+	if owner == _owner_now() + [game_uid, _launch]:
 		return true
 	if owner[3] == _launch:
 		_cancel_launch_request()
@@ -2943,7 +2955,10 @@ static func _test_lines(batch: Array, reply: Dictionary) -> PackedStringArray:
 				continue
 			for hint in row["warnings"]:
 				if typeof(hint) == TYPE_DICTIONARY and str(hint.get("message", "")) != "":
-					hints.get_or_add(int(row.get("index", -1)), []).append(str(hint["message"]))
+					var at := int(row.get("index", -1))
+					if not hints.has(at):
+						hints[at] = []
+					hints[at].append(str(hint["message"]))
 	var lines := PackedStringArray()
 	for i in batch.size():
 		var line := "[Blazium test] %s: " % str(batch[i].get("event", ""))
@@ -3091,7 +3106,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 			hints["experiment_variant"] = _experiment_variant
 		if not _experiments.is_empty():
 			hints["experiments"] = _experiments.duplicate(true)
-	var owner := [_login_gen, session_epoch, game_uid, _launch]
+	var owner := _owner_now() + [game_uid, _launch]
 	var token := ""
 	if _may_count_launches():
 		_launch.busy = true
@@ -3192,10 +3207,10 @@ func apply_lobby_presence(status: String, lobby_id: String, notice_exp: int = 0,
 		return
 	var token := jwt
 	var game := game_uid
-	var owner := [_login_gen, session_epoch]
+	var owner := _owner_now()
 	var http := HTTPRequest.new()
 	add_child(http)
-	if owner != [_login_gen, session_epoch]:
+	if owner != _owner_now():
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
@@ -3295,10 +3310,10 @@ func _progress(body: Dictionary, token: String = "", game: String = "") -> void:
 	if token == "" or not _valid_uid(game):
 		progress_failed.emit("Sign in before writing progress")
 		return
-	var owner := [_login_gen, session_epoch]
+	var owner := _owner_now()
 	var http := HTTPRequest.new()
 	add_child(http)
-	if owner != [_login_gen, session_epoch]:
+	if owner != _owner_now():
 		http.queue_free()
 		return
 	http.request_completed.connect(_bind_reply(http, func(_result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:

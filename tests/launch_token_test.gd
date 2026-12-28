@@ -18,6 +18,9 @@ func _player(token: String, agreed: bool = true) -> PlayerGames:
 	root.add_child(g)
 	if agreed:
 		g.set_consent(true)
+	else:
+		# Blazium Engine 0.9.125 and newer sends nothing before the player is asked, unless a game turns that off.
+		g.require_analytics_consent = false
 	if token != "":
 		_sign_in(g, token)
 	return g

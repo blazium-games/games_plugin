@@ -1,10 +1,10 @@
 extends RefCounted
 ## Consent, local device statistics, build manifest detection, and typed event builders
-## shared by BlaziumGames analytics calls. Works on stock Godot 4.3+ and Blazium Engine.
+## shared by BlaziumGames analytics calls. Works on stock Godot 4.1+ and Blazium Engine.
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.12.5"
+const SDK_VERSION := "godot-plugin/1.13.0"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800
