@@ -18,6 +18,9 @@ signal lobby_event(event: String, payload: Dictionary)
 ## The lobby moved between "in_lobby" and "in_game".
 signal lobby_state_changed(state: String)
 signal chat_received(sender: String, message: String, meta: Dictionary)
+## The server declined send_chat. The player stays in the lobby.
+## For compatibility lobby_failed follows with the same message.
+signal chat_rejected(code: String, message: String)
 ## What the script's on_action returned for send_action.
 signal action_replied(action_id: String, result: Dictionary)
 ## The script or the server refused send_action.
@@ -608,6 +611,13 @@ func _route_reply(asked: Dictionary, message: Dictionary, payload: Dictionary) -
 				var rows = payload.get("lobbies", [])
 				lobby_list_received.emit(rows if typeof(rows) == TYPE_ARRAY else [])
 				return true
+		"chat_lobby":
+			if message.get("ok") == false:
+				var err := _reply_error(message)
+				if err[0] == "CHAT_REJECTED":
+					chat_rejected.emit(err[0], err[1])
+					lobby_failed.emit(err[1])
+					return true
 		"game_action":
 			var action := str(asked.get("action_id", ""))
 			if ok:
