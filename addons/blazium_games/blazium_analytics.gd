@@ -4,7 +4,7 @@ extends RefCounted
 
 const Queue := preload("res://addons/blazium_games/standard_event_queue.gd")
 
-const SDK_VERSION := "godot-plugin/1.12.4"
+const SDK_VERSION := "godot-plugin/1.12.5"
 const CONSENT_FILE := "user://blazium_consent.cfg"
 const STATE_FILE := "user://blazium_analytics_state.cfg"
 const SESSION_TIMEOUT_SEC := 1800
@@ -15,9 +15,11 @@ const ENGINE_CONSENT_FILE := "user://telemetry_consent.json"
 ## The first words of that window that name everything this addon sends. The engine writes down which
 ## words the player answered. An answer to older words does not start the addon.
 const ENGINE_WINDOW_TEXT := 2
-## The words of BlaziumConsentForm, with the number the engine gives to the same words. They name the
-## play sessions and the random ID. Only a yes to them makes a record of each play session.
-const WINDOW_TEXT := 2
+## The words of BlaziumConsentForm, with the number the engine gives to the same words.
+const WINDOW_TEXT := 3
+## The first words that name the play sessions and the random ID. Only a yes to these or to later ones
+## makes a record of each play session.
+const PLAY_SESSION_TEXT := 2
 const CONSENT_CATEGORIES := ["crashes", "errors", "performance", "usage"]
 const VALID_ERROR_SEVERITIES := ["debug", "info", "warning", "error", "critical"]
 

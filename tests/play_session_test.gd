@@ -95,6 +95,13 @@ func _window() -> void:
 	form.open(g)
 	form._save_all(true)
 	_check(g.get_consent() == {"status": "set", "crashes": true, "errors": true, "performance": true, "usage": true} and g.is_play_session_agreed(), "accept all")
+	_check(not form.should_ask(g), "these are the newest words")
+	var all_yes := {"crashes": true, "errors": true, "performance": true, "usage": true}
+	g._analytics.set_consent(all_yes, {"crashes": 2, "errors": 2, "performance": 2, "usage": 2})
+	_check(g.is_play_session_agreed() and form.should_ask(g), "a yes to the words before still counts for play sessions, and it asks again")
+	form.open(g)
+	form._save_all(true)
+	_check(g.is_play_session_agreed() and not form.should_ask(g), "the new yes is the newest")
 	g.set_consent(true)
 	_check(g.is_play_session_agreed(), "the same yes again changes nothing")
 	g.set_consent({"usage": false})
