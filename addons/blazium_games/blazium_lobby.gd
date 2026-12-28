@@ -101,7 +101,7 @@ func _enter_tree() -> void:
 func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> void:
 	if OS.get_name() == "Web":
 		# The page has no call that creates a lobby. Deferred, so that a game can await lobby_failed after the call.
-		lobby_failed.emit.call_deferred("A browser build cannot create a lobby yet")
+		call_deferred("emit_signal", "lobby_failed", "A browser build cannot create a lobby yet")
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):
@@ -123,7 +123,7 @@ func create_lobby(jwt: String, lobby_type: String, options: Dictionary = {}) -> 
 func join_lobby(jwt: String, lobby_id: String, options: Dictionary = {}) -> void:
 	if OS.get_name() == "Web":
 		# Nor one that joins a lobby. A token alone is not a seat.
-		lobby_failed.emit.call_deferred("A browser build cannot join a lobby yet")
+		call_deferred("emit_signal", "lobby_failed", "A browser build cannot join a lobby yet")
 		return
 	var game_uid := str(ProjectSettings.get_setting("blazium/game/game_uid", ""))
 	if not _valid_uid(game_uid):

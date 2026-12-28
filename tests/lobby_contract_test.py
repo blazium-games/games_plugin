@@ -19,7 +19,7 @@ join = lobby.split("func join_lobby", 1)[1].split("var _queued_op", 1)[0]
 assert "_connect(" not in create
 # In a browser nothing is created or joined, so nothing may report a lobby.
 for entry in (create, join):
-    assert "lobby_failed.emit.call_deferred" in entry.split('if OS.get_name() == "Web":', 1)[1].split("return", 1)[0]
+    assert 'call_deferred("emit_signal", "lobby_failed"' in entry.split('if OS.get_name() == "Web":', 1)[1].split("return", 1)[0]
 web = lobby.split("func _web_list", 1)[1].split("\nfunc ", 1)[0]
 assert "lobby_created.emit" not in web and "lobby_joined.emit" not in web
 assert "_connect(" not in join
