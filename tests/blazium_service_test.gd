@@ -65,6 +65,16 @@ class TestService:
 	func _launch_args() -> PackedStringArray:
 		return args
 
+## What the addon makes when the game has no BlaziumBridge.
+class SharedService:
+	extends ServiceScript
+	static var fake = null
+	static var made := 0
+	func _init() -> void:
+		made += 1
+	func _js_bridge() -> Object:
+		return fake
+
 class WebLobby:
 	extends LobbyScript
 	func _is_web() -> bool:
@@ -91,7 +101,13 @@ func _main() -> void:
 	await _web_auth_changed()
 	await _web_lobby_and_ice()
 	await _web_lobby_node()
+	await _web_without_autoload()
+	await _web_autoload_wins()
+	await _web_own_service_added_later()
+	await _web_sign_in_without_page()
 	await _web_prompt_sign_in_falls_back()
+	GamesScript.bridge_script = null
+	SharedService.fake = null
 	if failures == 0:
 		print("blazium service ok")
 	else:
@@ -676,6 +692,181 @@ func _web_lobby_node() -> void:
 	_check(seen.is_empty() and lobby.current_lobby_id() == "", "web lobby: a new player starts without a lobby: %s" % [seen])
 	lobby.free()
 	svc.free()
+	await process_frame
+
+# ---- Web: the bridge that the addon makes itself ---------------------------------------------------------------
+
+func _shared_fake() -> FakeBridge:
+	var fake := FakeBridge.new()
+	fake.sdk.init_json = JSON.stringify(INIT)
+	fake.sdk.replies["lobby.create"] = '{"ok":true,"data":{"lobby_id":"L1","peers":["me"]}}'
+	fake.sdk.replies["lobby.join"] = '{"ok":true,"data":{"lobby_id":"L1","peers":["me"]}}'
+	fake.sdk.replies["lobby.forget"] = '{"ok":true,"data":{}}'
+	SharedService.fake = fake
+	SharedService.made = 0
+	GamesScript.bridge_script = SharedService
+	return fake
+
+func _heard(lobby: Node) -> Array:
+	var seen: Array = []
+	lobby.lobby_created.connect(func(id): seen.append(["created", id]))
+	lobby.lobby_joined.connect(func(id): seen.append(["joined", id]))
+	lobby.lobby_failed.connect(func(m): seen.append(["failed", m]))
+	lobby.chat_received.connect(func(_sender, text, _meta): seen.append(["chat", text]))
+	return seen
+
+func _methods(fake: FakeBridge) -> Array:
+	return fake.sdk.calls.map(func(c): return c[0])
+
+func _frames(count: int) -> void:
+	for i in count:
+		await process_frame
+
+func _web_without_autoload() -> void:
+	# Outside a browser nothing is made.
+	GamesScript.bridge_script = null
+	var lobby := WebLobby.new()
+	var seen := _heard(lobby)
+	root.add_child(lobby)
+	lobby.create_lobby("", "")
+	await _frames(3)
+	_check(seen == [["failed", "NO_HOST"]] and root.get_node_or_null("BlaziumSharedBridge") == null, "no autoload: no bridge outside a browser: %s" % [seen])
+	seen.clear()
+
+	# Two lobby nodes and the main node ask in the same frame: one bridge, and each call is sent once.
+	var fake := _shared_fake()
+	var second := WebLobby.new()
+	var second_seen := _heard(second)
+	root.add_child(second)
+	var games := GamesScript.new()
+	root.add_child(games)
+	lobby.create_lobby("", "")
+	second.join_lobby("", "L1")
+	games._bridge_call("player.progress")
+	await _frames(4)
+	_check(SharedService.made == 1 and get_nodes_in_group("blazium_service").size() == 1 and root.get_node_or_null("BlaziumSharedBridge") != null, "no autoload: one shared bridge, made %d" % SharedService.made)
+	var methods := _methods(fake)
+	methods.sort()
+	_check(methods == ["lobby.create", "lobby.join", "player.progress"], "no autoload: each call once: %s" % [methods])
+	_check(seen == [["created", "L1"]] and second_seen == [["joined", "L1"]], "no autoload: both lobby nodes get their answer: %s %s" % [seen, second_seen])
+	fake.sdk.emit_event("lobby.message", {"id": "chat_notif_1", "ok": true, "payload": {"sender": "other", "message": "gl"}})
+	_check(seen.count(["chat", "gl"]) == 1 and second_seen.count(["chat", "gl"]) == 1, "no autoload: a message comes once for each node: %s %s" % [seen, second_seen])
+	_check(not games._has_web_bridge(), "no autoload: launches are reported as before")
+
+	# The bridge outlives the node that asked for it first, and another player signs in.
+	lobby.free()
+	var epoch := GamesScript.session_epoch
+	fake.sdk.emit_event("auth.changed", {"signed_in": true, "user_id": "user-2"})
+	_check(GamesScript.session_epoch == epoch + 1 and second.current_lobby_id() == "", "no autoload: a new player starts without a lobby")
+	second.free()
+	games.free()
+	root.get_node("BlaziumSharedBridge").free()
+
+	# Leaving while the bridge is made: the page is never asked for a lobby.
+	fake = _shared_fake()
+	lobby = WebLobby.new()
+	seen = _heard(lobby)
+	root.add_child(lobby)
+	lobby.create_lobby("", "")
+	(func(): lobby.leave_lobby()).call_deferred()
+	await _frames(4)
+	_check(not _methods(fake).has("lobby.create") and seen.is_empty(), "no autoload: a create that was left is not sent: %s %s" % [_methods(fake), seen])
+	lobby.free()
+	root.get_node("BlaziumSharedBridge").free()
+	await process_frame
+
+func _web_autoload_wins() -> void:
+	# An autoload that is there already, and one with another name.
+	for title in ["BlaziumBridge", "MyBridge"]:
+		var unused := _shared_fake()
+		var fake := FakeBridge.new()
+		fake.sdk.init_json = unused.sdk.init_json
+		fake.sdk.replies = unused.sdk.replies
+		var svc := _service(fake)
+		svc.name = title
+		root.add_child(svc)
+		var lobby := WebLobby.new()
+		var seen := _heard(lobby)
+		root.add_child(lobby)
+		lobby.create_lobby("", "")
+		await _frames(3)
+		_check(SharedService.made == 0 and seen == [["created", "L1"]] and unused.sdk.calls.is_empty(), "%s: used, and no second bridge: %s" % [title, seen])
+		lobby.free()
+		svc.free()
+	# An autoload that enters after the node which asked, in the same frame.
+	var late_fake := _shared_fake()
+	var early := WebLobby.new()
+	var early_seen := _heard(early)
+	root.add_child(early)
+	early.create_lobby("", "")
+	var late := _service(late_fake)
+	late.name = "BlaziumBridge"
+	(func(): root.add_child(late)).call_deferred()
+	await _frames(4)
+	_check(SharedService.made == 0 and early_seen == [["created", "L1"]], "an autoload that enters later in the start is used: %s" % [early_seen])
+	early.free()
+	late.free()
+	await process_frame
+
+func _web_own_service_added_later() -> void:
+	var fake := _shared_fake()
+	var lobby := WebLobby.new()
+	var seen := _heard(lobby)
+	root.add_child(lobby)
+	lobby.create_lobby("", "")
+	await _frames(3)
+	var shared := root.get_node("BlaziumSharedBridge")
+	var old_cb = fake.sdk.event_cb
+	# One call still waits when the game adds its own.
+	lobby.send_chat("hi")
+	var waiting = fake.sdk.parked.pop_back()
+	var own := _service(fake)
+	own.name = "BlaziumBridge"
+	root.add_child(own)
+	await _frames(2)
+	_check(is_instance_valid(shared) and get_nodes_in_group("blazium_service") == [own], "own service: the shared one waits for its last answer")
+	seen.clear()
+	# The page still knows both callbacks and calls both.
+	var message := JSON.stringify({"id": "chat_notif_1", "ok": true, "payload": {"sender": "other", "message": "gl"}})
+	for cb in [old_cb, fake.sdk.event_cb]:
+		cb.call(["lobby.message", message])
+	_check(seen == [["chat", "gl"]], "own service: a message comes once: %s" % [seen])
+	var epoch := GamesScript.session_epoch
+	waiting.call(['{"ok":false,"error":{"code":"RATE_LIMITED"}}'])
+	_check(seen == [["chat", "gl"], ["failed", "RATE_LIMITED"]], "own service: the waiting call gets its answer: %s" % [seen])
+	for cb in [old_cb, fake.sdk.event_cb]:
+		cb.call(["auth.changed", '{"signed_in":true}'])
+	_check(GamesScript.session_epoch == epoch + 1, "own service: a new player is noticed once")
+	await _frames(2)
+	_check(not is_instance_valid(shared), "own service: the shared one is gone")
+	lobby.free()
+	own.free()
+	await process_frame
+
+func _web_sign_in_without_page() -> void:
+	# A page without the SDK. The bridge falls back to the sign-in of the node, which must not ask the bridge again.
+	var fake := _shared_fake()
+	fake.present = false
+	var games := GamesScript.new()
+	root.add_child(games)
+	var failed: Array = []
+	games.login_failed.connect(func(m: String): failed.append(m))
+	await _frames(2)
+	games._web_sign_in()
+	await _frames(2)
+	var shared = root.get_node("BlaziumSharedBridge")
+	shared._process(5.0)
+	await _frames(1)
+	_check(failed == ["NO_HOST"], "sign-in without a page fails once: %s" % [failed])
+	# With a page the player is asked there.
+	shared.free()
+	fake = _shared_fake()
+	fake.sdk.replies["auth.promptSignIn"] = '{"ok":true,"data":{"started":true}}'
+	games._web_sign_in()
+	await _frames(3)
+	_check(_methods(fake) == ["auth.promptSignIn"] and failed.size() == 1, "sign-in asks the page: %s" % [_methods(fake)])
+	games.free()
+	root.get_node("BlaziumSharedBridge").free()
 	await process_frame
 
 func _web_prompt_sign_in_falls_back() -> void:

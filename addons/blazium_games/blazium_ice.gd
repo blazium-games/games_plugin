@@ -117,7 +117,7 @@ func _fetch_ice_web(session_id: String) -> void:
 	if not is_inside_tree():
 		ice_denied.emit()
 		return
-	var bridge = get_node_or_null("/root/BlaziumBridge")
+	var bridge = await GamesScript.open_web_bridge(self)
 	if bridge == null or not bridge.has_method("call_service"):
 		ice_denied.emit()
 		return

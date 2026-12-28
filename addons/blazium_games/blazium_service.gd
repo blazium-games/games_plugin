@@ -9,8 +9,10 @@ extends Node
 ## a NO_HOST result, and the focus signals come from the engine's focus notifications.
 ## A game that never uses this node behaves exactly as before.
 ##
-## Setup: the plugin does not manage autoloads, so add the node yourself in Project Settings > Globals:
+## Setup: the other nodes of the addon make one bridge for all of them when a browser game needs it. Add the node
+## yourself in Project Settings > Globals when your game uses the signals or functions of this class:
 ##   BlaziumBridge="*res://addons/blazium_games/blazium_service.gd"
+## The addon then uses yours. The plugin does not manage autoloads.
 ##
 ## Startup: wait for `initialized`. It fires once, with ok = true and the init payload when the SDK
 ## answered, or with ok = false and {} when there is no SDK (desktop) or it did not answer within
@@ -62,6 +64,12 @@ var init_data := {}
 var init_timeout := 3.0
 ## Seconds to wait for one call to answer.
 var call_timeout := 30.0
+
+## True for the bridge that the addon made itself. It makes way when the game adds its own.
+var shared := false
+var _retired := false
+## Calls that have not returned yet.
+var _busy := 0
 
 var _state := _State.DETECTING
 var _elapsed := 0.0
@@ -163,6 +171,14 @@ func game_ready() -> void:
 func call_service(method: String, params := {}, timeout := 0.0) -> Dictionary:
 	if not is_inside_tree():
 		return error_result("NO_HOST", "the Blazium service is not in the scene tree", false)
+	_busy += 1
+	var result := await _call_page(method, params, timeout)
+	_busy -= 1
+	if _retired and _busy == 0:
+		queue_free()
+	return result
+
+func _call_page(method: String, params, timeout: float) -> Dictionary:
 	await _settle()
 	if _state != _State.READY or _sdk == null or not is_inside_tree():
 		return error_result("NO_HOST", "no Blazium host is available", false)
@@ -181,6 +197,14 @@ func call_service(method: String, params := {}, timeout := 0.0) -> Dictionary:
 	_pending.erase(id)
 	_callbacks.erase(id)
 	return result
+
+## The game has its own BlaziumService now. This one hears nothing more, and goes when its last call is answered.
+func _make_way(bridge: Node) -> void:
+	_retired = true
+	remove_from_group(GamesScript.BRIDGE_GROUP)
+	get_tree().call_group("blazium_lobby", "_move_to_bridge", bridge)
+	if _busy == 0:
+		queue_free()
 
 ## A lobby token for this game: {"ok": true, "token", "expires_in", "guest"} or {"ok": false, "error": {...}}.
 ## A guest has no lobby access: the error is AUTH_REQUIRED, and prompt_sign_in() may follow. Use it with await.
@@ -478,6 +502,8 @@ func _on_call_timeout(id: int) -> void:
 		_call_resolved.emit(id)
 
 func _on_js_event(args: Array) -> void:
+	if _retired:
+		return
 	var event_name := str(args[0]) if args.size() > 0 else ""
 	var data := {}
 	if args.size() > 1:
@@ -550,6 +576,13 @@ func _set_focus(focused: bool) -> void:
 		focus_lost.emit()
 
 func _notification(what: int) -> void:
+	# Here and not in _enter_tree(), which a script that extends this class may replace.
+	if what == NOTIFICATION_ENTER_TREE and not _retired:
+		if not shared:
+			for other in get_tree().get_nodes_in_group(GamesScript.BRIDGE_GROUP):
+				if other != self and other.get("shared") == true:
+					other._make_way(self)
+		add_to_group(GamesScript.BRIDGE_GROUP)
 	if _state == _State.READY:
 		return
 	# Without the SDK the engine tells us about focus.
