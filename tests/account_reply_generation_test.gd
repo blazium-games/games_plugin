@@ -144,6 +144,8 @@ func _new_games() -> LocalApiGames:
 	root.add_child(games)
 	games.game_uid = GAME_UID
 	games.use_signed_in_events = true
+	# Nobody is asked in this test. Blazium Engine 0.9.125 and newer sends nothing then, unless a game turns that off.
+	games.require_analytics_consent = false
 	return games
 
 func _sign_in_restore(games, token: String) -> bool:

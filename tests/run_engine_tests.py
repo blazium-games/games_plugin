@@ -29,6 +29,10 @@ for name in names:
         shutil.copytree(TESTS.parent / "addons", project / "addons")
         shutil.copytree(TESTS.parent / "examples", project / "examples")
         shutil.copytree(TESTS, project / "tests", ignore=shutil.ignore_patterns("*.py", "__pycache__"))
+        if version < (4, 0):
+            # What the plugin does in Blazium Engine when somebody turns it on, see class_name_test.gd.
+            main = project / "addons" / "blazium_games" / "blazium_games.gd"
+            main.write_text("#" + main.read_text(encoding="utf-8"), encoding="utf-8")
         (project / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Addon tests"\n', encoding="utf-8")
         env = {**os.environ, **{key: folder for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA")}}
         subprocess.run([engine, "--headless", "--path", str(project), *IMPORT], env=env, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

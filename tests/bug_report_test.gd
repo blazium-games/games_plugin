@@ -237,6 +237,8 @@ func _form() -> void:
 	if words == "":
 		words = form._details.get_parent().get_child(1).text
 	_check(fields.all(func(field: String) -> bool: return words.contains(field)), "form: the tick box names every detail")
+	var empty: Texture2D = form._details.get_theme_icon("unchecked")
+	_check(empty.get_image().get_pixel(0, 0).get_luminance() > 0.5, "form: an empty tick box has a light frame")
 	form._root.size = Vector2(360, 640)
 	await process_frame
 	await process_frame
@@ -252,7 +254,13 @@ func _form() -> void:
 	_check(got == ["bug-9"] and not form._send.visible and form._cancel.has_focus(), "form: thanks the player")
 	form._cancel.pressed.emit()
 	_check(got == ["bug-9", "closed"] and not form.is_open() and not paused, "form: the game goes on")
+	var own := ImageTexture.create_from_image(Image.create(20, 20, false, Image.FORMAT_RGBA8))
+	form.form_theme = Theme.new()
+	form.form_theme.set_icon("unchecked", "CheckBox", own)
+	await form.open(g)
+	_check(form._details.get_theme_icon("unchecked") == own, "form: the tick box of the game's own theme stays")
 	form.free()
+	paused = false
 	g.free()
 
 ## What the form takes from the log. All names and values are invented.
