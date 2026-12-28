@@ -645,6 +645,15 @@ func _web_lobby_node() -> void:
 	_check(seen == [["left"], ["left"]] and lobby.current_lobby_id() == "", "web lobby: left stays the last word: %s" % [seen])
 	seen.clear()
 
+	# Leaving while a chat message is on its way.
+	fake.sdk.replies.erase("lobby.chat")
+	lobby.send_chat("bye")
+	waiting = fake.sdk.parked.pop_back()
+	lobby.leave_lobby()
+	waiting.call(['{"ok":false,"error":{"code":"NETWORK"}}'])
+	_check(seen == [["left"]], "web lobby: a call that was left says nothing: %s" % [seen])
+	seen.clear()
+
 	# A seat that comes after the page gave up.
 	said.call({"id": "n8", "op": "seated", "payload": {"lobby_id": "L6", "peers": ["me"]}})
 	_check(seen == [["joined", "L6"], ["seated", ["me"]]] and lobby.current_lobby_id() == "L6", "web lobby: a late seat names its lobby: %s" % [seen])

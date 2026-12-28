@@ -258,6 +258,7 @@ func _page_call(method: String, params: Dictionary = {}, timeout := 0.0) -> Dict
 		_epoch = GamesScript.session_epoch
 	if bridge.has_signal("lobby_message") and not bridge.lobby_message.is_connected(_on_page_message):
 		bridge.lobby_message.connect(_on_page_message)
+	if bridge.has_signal("lobby_closed") and not bridge.lobby_closed.is_connected(_on_page_closed):
 		bridge.lobby_closed.connect(_on_page_closed)
 	var res = await bridge.call_service(method, params, timeout)
 	return res if typeof(res) == TYPE_DICTIONARY else {"ok": false, "error": {"code": "SERVER_ERROR", "message": "SERVER_ERROR"}}
@@ -274,9 +275,10 @@ func send_action(action_id: String, params: Dictionary = {}) -> String:
 	return _send("game_action", {"action_id": action_id, "params": params}, _lobby_id, action_id)
 
 func _send_action_web(action_id: String, params: Dictionary) -> void:
+	var left := _left
 	var epoch := GamesScript.session_epoch
 	var res: Dictionary = await _page_call("lobby.send", {"action_id": action_id, "params": params, "lobby": _lobby_id})
-	if epoch != GamesScript.session_epoch:
+	if epoch != GamesScript.session_epoch or left != _left:
 		return
 	if not bool(res.get("ok", false)):
 		var err = res.get("error", {})
@@ -303,9 +305,10 @@ func kick(peer_id: String) -> String:
 ## Says something to everyone in the lobby. The script may filter it with _can_peer_chat.
 func send_chat(message: String, meta: Dictionary = {}) -> void:
 	if _is_web():
+		var left := _left
 		var epoch := GamesScript.session_epoch
 		var res: Dictionary = await _page_call("lobby.chat", {"message": message, "meta": meta, "lobby": _lobby_id})
-		if epoch != GamesScript.session_epoch:
+		if epoch != GamesScript.session_epoch or left != _left:
 			return
 		if not bool(res.get("ok", false)):
 			var err = res.get("error", {})
@@ -324,9 +327,10 @@ func send_chat(message: String, meta: Dictionary = {}) -> void:
 ## Reads this lobby's public_data, private_data or tags; lobby_data_received answers.
 func get_lobby_data(keys: Array = ["public_data", "tags"]) -> void:
 	if _is_web():
+		var left := _left
 		var epoch := GamesScript.session_epoch
 		var res: Dictionary = await _page_call("lobby.data", {"keys": keys, "lobby": _lobby_id})
-		if epoch != GamesScript.session_epoch:
+		if epoch != GamesScript.session_epoch or left != _left:
 			return
 		if not bool(res.get("ok", false)):
 			lobby_failed.emit("NO_HOST")
