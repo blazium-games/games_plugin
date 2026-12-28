@@ -62,6 +62,11 @@ class TestService:
 	func _launch_args() -> PackedStringArray:
 		return args
 
+class WebLobby:
+	extends LobbyScript
+	func _is_web() -> bool:
+		return true
+
 var failures := 0
 
 func _check(cond: bool, what: String) -> void:
@@ -82,6 +87,7 @@ func _main() -> void:
 	await _web_events()
 	await _web_auth_changed()
 	await _web_lobby_and_ice()
+	await _web_lobby_node()
 	await _web_prompt_sign_in_falls_back()
 	if failures == 0:
 		print("blazium service ok")
@@ -514,6 +520,106 @@ func _web_lobby_and_ice() -> void:
 	_check(dres["ok"] == false and dres["error"]["code"] == "AUTH_REQUIRED", "desktop: lobby_token delegates to request_scoped_token: %s" % [dres])
 	games.free()
 	dsvc.free()
+
+# ---- Web: the lobby node and the page's lobby socket --------------------------------------------------------
+
+func _web_lobby_node() -> void:
+	var fake := FakeBridge.new()
+	fake.sdk.init_json = JSON.stringify(INIT)
+	var svc := _service(fake)
+	svc.name = "BlaziumBridge"
+	root.add_child(svc)
+	var lobby := WebLobby.new()
+	root.add_child(lobby)
+	var seen: Array = []
+	lobby.lobby_created.connect(func(id): seen.append(["created", id]))
+	lobby.lobby_joined.connect(func(id): seen.append(["joined", id]))
+	lobby.seated.connect(func(peers): seen.append(["seated", peers]))
+	lobby.lobby_loading.connect(func(): seen.append(["loading"]))
+	lobby.lobby_failed.connect(func(m): seen.append(["failed", m]))
+	lobby.lobby_event.connect(func(ev, p): seen.append(["event", ev, p]))
+	lobby.lobby_state_changed.connect(func(s): seen.append(["state", s]))
+	lobby.peer_joined.connect(func(id): seen.append(["peer_joined", id]))
+	lobby.chat_received.connect(func(sender, text, _meta): seen.append(["chat", sender, text]))
+	lobby.action_replied.connect(func(a, res): seen.append(["replied", a, res]))
+	lobby.action_refused.connect(func(a, code, m): seen.append(["refused", a, code, m]))
+	lobby.lobby_data_received.connect(func(d): seen.append(["data", d]))
+	lobby.lobby_left.connect(func(): seen.append(["left"]))
+	var said := func(message: Dictionary) -> void: fake.sdk.emit_event("lobby.message", message)
+
+	# A player who is not signed in. The answer comes after the call, so that a game can await it.
+	fake.sdk.replies["lobby.create"] = '{"ok":false,"error":{"code":"AUTH_REQUIRED","message":"sign in to use lobbies"}}'
+	lobby.create_lobby("", "")
+	_check(seen.is_empty(), "web lobby: nothing is emitted inside the call")
+	await process_frame
+	_check(seen == [["failed", "sign in to use lobbies"]], "web lobby: a refusal: %s" % [seen])
+	seen.clear()
+
+	# Create: the server's messages pass by first, and the game hears of the lobby once.
+	fake.sdk.replies.erase("lobby.create")
+	lobby.create_lobby("", "", {"name": "Room", "max_players": 4})
+	await process_frame
+	var asked: Array = fake.sdk.calls[fake.sdk.calls.size() - 1]
+	_check(asked[0] == "lobby.create" and JSON.parse_string(asked[1]) == {"name": "Room", "max_players": 4.0}, "web lobby: create asks the page: %s" % [asked])
+	said.call({"id": "1", "ok": true, "payload": {"op": "authorized", "user_id": "me"}})
+	said.call({"id": "2", "ok": true, "payload": {"state": "lobby_loading"}})
+	said.call({"id": "2", "ok": true, "payload": {"lobby_id": "L1", "peers": ["me"]}})
+	said.call({"id": "n1", "op": "lobby_created", "payload": {"lobby_id": "L1"}})
+	_check(seen == [["loading"]] and lobby.my_peer_id() == "me" and lobby.is_open(), "web lobby: only the loading notice before the answer: %s" % [seen])
+	fake.sdk.parked.pop_back().call(['{"ok":true,"data":{"lobby_id":"L1","peers":["me"]}}'])
+	said.call({"id": "n2", "op": "lobby_created", "payload": {"lobby_id": "L1"}})
+	_check(seen == [["loading"], ["created", "L1"], ["seated", ["me"]]] and lobby.current_lobby_id() == "L1", "web lobby: created once: %s" % [seen])
+	seen.clear()
+
+	# What the script and the other players send.
+	said.call({"id": "n3", "op": "peer_joined", "payload": {"peer_id": "other"}})
+	said.call({"id": "n4", "op": "state_changed", "payload": {"state": "in_game"}})
+	said.call({"id": "n5", "op": "race_start", "payload": {"seed": "7"}})
+	said.call({"id": "chat_notif_6", "ok": true, "payload": {"sender": "other", "message": "gl"}})
+	_check(seen == [["peer_joined", "other"], ["state", "in_game"], ["event", "race_start", {"seed": "7"}], ["chat", "other", "gl"]], "web lobby: notices: %s" % [seen])
+	seen.clear()
+
+	# Replies go to the request that asked. Another request on the page is not this node's.
+	fake.sdk.replies["lobby.send"] = '{"ok":true,"data":{"request_id":"7","lobby":"L1"}}'
+	lobby.send_action("move", {})
+	said.call({"id": "7", "ok": true, "payload": {"place": "a"}})
+	lobby.send_action("move", {})
+	said.call({"id": "7", "ok": false, "err": {"code": "BUSY", "msg": "busy"}})
+	fake.sdk.replies["lobby.data"] = '{"ok":true,"data":{"request_id":"8","lobby":"L1"}}'
+	lobby.get_lobby_data()
+	_check(seen.size() == 2, "web lobby: the page's receipt is not the data: %s" % [seen])
+	said.call({"id": "8", "ok": true, "payload": {"public_data": {}}})
+	fake.sdk.replies["lobby.chat"] = '{"ok":true,"data":{"request_id":"9","lobby":"L1"}}'
+	lobby.send_chat("hi")
+	said.call({"id": "9", "ok": false, "err": {"code": "CHAT_REJECTED", "msg": "no"}})
+	said.call({"id": "99", "ok": false, "err": {"code": "BUSY", "msg": "not ours"}})
+	_check(seen == [["replied", "move", {"place": "a"}], ["refused", "move", "BUSY", "busy"], ["data", {"public_data": {}}], ["failed", "no"]], "web lobby: replies: %s" % [seen])
+	seen.clear()
+
+	# Leaving, then a join with a password.
+	fake.sdk.replies["lobby.forget"] = '{"ok":true,"data":{}}'
+	lobby.leave_lobby()
+	_check(seen == [["left"]] and lobby.current_lobby_id() == "" and not lobby.is_open(), "web lobby: leaving forgets the lobby: %s" % [seen])
+	seen.clear()
+	fake.sdk.replies["lobby.join"] = '{"ok":true,"data":{"lobby_id":"L2","peers":["a","me"]}}'
+	lobby.join_lobby("", "L2", {"password": "pw"})
+	await process_frame
+	asked = fake.sdk.calls[fake.sdk.calls.size() - 1]
+	_check(asked[0] == "lobby.join" and JSON.parse_string(asked[1]) == {"lobby_id": "L2", "password": "pw"}, "web lobby: join asks the page: %s" % [asked])
+	_check(seen == [["joined", "L2"], ["seated", ["a", "me"]]] and lobby.current_lobby_id() == "L2", "web lobby: joined: %s" % [seen])
+	seen.clear()
+
+	# Another player signs in while a join waits. Nothing of the first one reaches the game.
+	fake.sdk.replies.erase("lobby.join")
+	lobby.join_lobby("", "L3")
+	await process_frame
+	fake.sdk.emit_event("auth.changed", {"signed_in": true, "user_id": "user-2"})
+	said.call({"id": "n9", "op": "race_start", "payload": {}})
+	fake.sdk.parked.pop_back().call(['{"ok":true,"data":{"lobby_id":"L3","peers":[]}}'])
+	_check(seen.is_empty() and lobby.current_lobby_id() == "", "web lobby: a new player starts without a lobby: %s" % [seen])
+	lobby.free()
+	svc.free()
+	await process_frame
 
 func _web_prompt_sign_in_falls_back() -> void:
 	var fake := FakeBridge.new()

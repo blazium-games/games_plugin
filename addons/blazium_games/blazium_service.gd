@@ -35,6 +35,8 @@ signal wallet_synced
 signal launch_intent_received(intent_type: String, params: Dictionary)
 signal audio_host_muted(muted: bool)
 signal lobby_credentials_invalidated
+## Something the lobby server sent to the page, as it came. BlaziumLobby turns it into its own signals.
+signal lobby_message(message: Dictionary)
 ## A guest session was merged into the account that just signed in. status: done, pending, skipped or none.
 signal guest_merged(status: String)
 
@@ -155,7 +157,8 @@ func game_ready() -> void:
 	await call_service("lifecycle.ready")
 
 ## Runs one SDK method (for example "sapi.call", "daily.status", "time.now"). Use it with await.
-func call_service(method: String, params := {}) -> Dictionary:
+## timeout is in seconds. 0 means call_timeout.
+func call_service(method: String, params := {}, timeout := 0.0) -> Dictionary:
 	if not is_inside_tree():
 		return error_result("NO_HOST", "the Blazium service is not in the scene tree", false)
 	await _settle()
@@ -168,7 +171,7 @@ func call_service(method: String, params := {}) -> Dictionary:
 	_callbacks[id] = cb
 	_sdk.godotCall(method, JSON.stringify(params), cb)
 	if _pending.get(id, null) == null:
-		var timer := get_tree().create_timer(call_timeout)
+		var timer := get_tree().create_timer(timeout if timeout > 0.0 else call_timeout)
 		timer.timeout.connect(_on_call_timeout.bind(id))
 		while _pending.get(id, null) == null:
 			await _call_resolved
@@ -506,6 +509,8 @@ func handle_event(event_name: String, data: Dictionary) -> void:
 			audio_host_muted.emit(bool(data.get("muted", false)))
 		"lobby.credentials_invalidated":
 			lobby_credentials_invalidated.emit()
+		"lobby.message":
+			lobby_message.emit(data)
 
 func _on_auth_changed(info: Dictionary) -> void:
 	# Same effect as a sign-in change: lobby and relay state of the previous account is dropped first.

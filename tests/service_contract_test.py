@@ -26,7 +26,7 @@ for sig in [
 ]:
     assert sig in service, sig
 for fn in [
-    "func call_service(method: String, params := {}) -> Dictionary:",
+    "func call_service(method: String, params := {}, timeout := 0.0) -> Dictionary:",
     "func server_now() -> float:",
     "func prompt_sign_in(reason := \"\") -> void:",
     "func gameplay_start(mode := \"\") -> void:",
