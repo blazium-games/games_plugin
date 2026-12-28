@@ -38,8 +38,8 @@ const VALUES: Array[String] = [
 const OPTIONS := "(?i)((?:^|[^\\w\\-])--?(?:[a-z0-9]+[_\\-])*(?:password|passwd|passphrase|pwd|secret|token|key|credentials?|cookie|otp)[\"']?(?:[ \\t]*[=,][ \\t]*|[ \\t]+))" \
 	+ "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|-?[^\\s\"',\\-][^\\s\"',]*)"
 
-## They name nobody, and stand in "user://" and "/root/Main". "Data" is the home folder of a sandboxed game on a Mac.
-const NO_NAMES: Array[String] = ["root", "user", "localhost", "data"]
+## They name nobody, and stand in "user://" and "/root/Main". A log that the game hands over keeps them.
+const NO_NAMES: Array[String] = ["root", "user", "localhost"]
 
 static var _start := -1
 
@@ -72,14 +72,15 @@ static func names() -> Array[String]:
 	var found := people()
 	found.append(RenderingServer.get_video_adapter_name())
 	found.append(OS.get_processor_name())
-	return _words(found)
+	return found
 
 ## The names of this computer and its user.
 static func people() -> Array[String]:
 	var found: Array[String] = []
 	for folder in home():
 		var full := folder.strip_edges().replace("\\", "/").trim_suffix("/")
-		if full.rfind("/") > 0:
+		# "Data" is the home folder of a sandboxed game on a Mac.
+		if full.rfind("/") > 0 and full.get_file() != "Data":
 			found.append(full.get_file())
 	for name in ["COMPUTERNAME", "HOSTNAME", "USERNAME", "USER", "LOGNAME", "USERDOMAIN"]:
 		found.append(OS.get_environment(name))
@@ -87,23 +88,12 @@ static func people() -> Array[String]:
 		var host := FileAccess.get_file_as_string("/etc/hostname").strip_edges()
 		found.append(host)
 		found.append(host.get_slice(".", 0))
-	return _words(found)
-
-## The names that are safe to remove, the longest first, so that "sam-pc" goes before "sam".
-static func _words(known: Array[String]) -> Array[String]:
-	var words: Array[String] = []
-	for name in known:
-		var word := name.strip_edges()
-		# A very short name is part of too many texts.
-		if word.length() > 2 and not word.to_lower() in NO_NAMES and not word in words:
-			words.append(word)
-	words.sort_custom(func(a: String, b: String) -> bool: return a.length() > b.length())
-	return words
+	return found
 
 ## For a log that the game itself hands over: only the names of the user and the computer, the home folder, and the
 ## values of start options such as --password. Every line stays.
 static func clean_names(text: String, homes: Array[String], known: Array[String]) -> String:
-	var rules := _name_rules(homes, known)
+	var rules := _name_rules(homes, known, true)
 	rules.push_front(RegEx.create_from_string(OPTIONS))
 	for rule in rules:
 		if not rule.is_valid():
@@ -111,19 +101,28 @@ static func clean_names(text: String, homes: Array[String], known: Array[String]
 		text = rule.sub(text, "$1...", true)
 	return text
 
-## Whole words only: "sam" stays in "sample".
-static func _name_rules(homes: Array[String], known: Array[String]) -> Array[RegEx]:
+## Whole words only: "sam" stays in "sample". With careful, ordinary words stay too: NO_NAMES, "/root", and a word of
+## two letters in other capitals than the name.
+static func _name_rules(homes: Array[String], known: Array[String], careful: bool) -> Array[RegEx]:
 	var rules: Array[RegEx] = []
 	for folder in homes:
 		var slashes := folder.strip_edges().replace("\\", "/").trim_suffix("/")
-		# Not a folder right below the root, such as "/root". A path in JSON has every backslash twice.
-		if slashes.rfind("/") > 0:
+		# A path in JSON has every backslash twice.
+		if slashes.rfind("/") > 0 or (not careful and slashes.length() > 3):
 			var parts := PackedStringArray()
 			for part in slashes.split("/"):
 				parts.append("\\Q" + part + "\\E")
 			rules.append(RegEx.create_from_string("(?i)()" + "[\\\\/]+".join(parts) + "(?![\\p{L}\\p{N}])"))
-	for word in _words(known):
-		rules.append(RegEx.create_from_string("(?i)()(?<![\\p{L}\\p{N}])\\Q" + word + "\\E(?![\\p{L}\\p{N}])"))
+	var words: Array[String] = []
+	for name in known:
+		var word := name.strip_edges()
+		if word.length() > 1 and not word in words and not (careful and word.to_lower() in NO_NAMES):
+			words.append(word)
+	# The longest first, so that "sam-pc" goes before "sam".
+	words.sort_custom(func(a: String, b: String) -> bool: return a.length() > b.length())
+	for word in words:
+		var capitals := "" if careful and word.length() == 2 else "(?i)"
+		rules.append(RegEx.create_from_string(capitals + "()(?<![\\p{L}\\p{N}])\\Q" + word + "\\E(?![\\p{L}\\p{N}])"))
 	return rules
 
 ## The last lines after the mark, without what can name a person or open an account.
@@ -145,7 +144,7 @@ static func end(log_path: String, from: int, homes: Array[String], known: Array[
 
 static func clean(text: String, homes: Array[String], known: Array[String]) -> String:
 	var drop := RegEx.create_from_string(LINES)
-	var rules := _name_rules(homes, known)
+	var rules := _name_rules(homes, known, false)
 	rules.push_front(RegEx.create_from_string(OPTIONS))
 	for pattern in VALUES:
 		rules.append(RegEx.create_from_string(pattern))

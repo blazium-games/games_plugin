@@ -373,11 +373,12 @@ func _respond(conn, code: int, body: String) -> void:
 func _known_names() -> void:
 	var text: GDScript = load("res://addons/blazium_games/blazium_log_text.gd")
 	var homes: Array[String] = ["D:\\Profiles\\Mari Gold", "/root"]
-	var names: Array[String] = ["Mari", "Mari Gold", "Marigold", "al", "MARI-DESKTOP", "root", "user", "localhost", "Jörg"]
+	var names: Array[String] = ["Mari", "Mari Gold", "Marigold", "al", "x", "MARI-DESKTOP", "root", "user", "localhost", "Jörg"]
 	for pair in [
 		["Hello marigold, on Mari-Desktop.", "Hello ..., on ...."],
 		["marigolds grow, Marigold_2 too", "marigolds grow, ..._2 too"],
-		["al /root/Main user://logs/game.log localhost", "al /root/Main user://logs/game.log localhost"],
+		["/root/Main user://logs/game.log localhost", "/root/Main user://logs/game.log localhost"],
+		["al sent x to Al, also AL and pal", "... sent x to Al, also AL and pal"],
 		["Jörg met Jörgen and Jörgö", "... met Jörgen and Jörgö"],
 		["open D:\\Profiles\\Mari Gold\\save.dat", "open ...\\save.dat"],
 		["open d:/profiles/mari gold/save.dat", "open .../save.dat"],
@@ -395,8 +396,8 @@ func _known_names() -> void:
 	]:
 		var got: String = text.clean_names(pair[0], homes, names)
 		_check(got == pair[1], "names: %s became %s" % [pair[0], got])
-	var form: String = text.clean("started with --password hunter2 --level 3 by al\nopen /root/Main", homes, names)
-	_check(form == "started with --password ... --level 3 by al\nopen /root/Main", "names: the form sends %s" % form)
+	var form: String = text.clean("started with --password hunter2 --level 3 by Al, also x\nopen root/Main", homes, names)
+	_check(form == "started with --password ... --level 3 by ..., also x\nopen .../Main", "names: the form sends %s" % form)
 	var g: Node = load("res://addons/blazium_games/blazium_games.gd").new()
 	_check(g._bug_log("game --password hunter2\nsteam 76561190000000001") == "game --password ...\nsteam <steam_id>", "names: report_bug cleans the log of the game")
 	g.free()
