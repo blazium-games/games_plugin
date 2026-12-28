@@ -67,6 +67,7 @@ func _main() -> void:
 	await _kept_and_sent_later()
 	await _form()
 	_log_text()
+	_known_names()
 	_server.stop()
 	DirAccess.remove_absolute(SHOT)
 	print("bug report ok" if failures == 0 else "bug report failures: %d" % failures)
@@ -367,3 +368,35 @@ func _respond(conn, code: int, body: String) -> void:
 	peer.put_data(head.to_utf8_buffer())
 	peer.put_data(payload)
 	conn.replied = true
+
+## The same examples as in the test of the engine. All names and values are invented.
+func _known_names() -> void:
+	var text: GDScript = load("res://addons/blazium_games/blazium_log_text.gd")
+	var homes: Array[String] = ["D:\\Profiles\\Mari Gold", "/root"]
+	var names: Array[String] = ["Mari", "Mari Gold", "Marigold", "al", "MARI-DESKTOP", "root", "user", "localhost", "Jörg"]
+	for pair in [
+		["Hello marigold, on Mari-Desktop.", "Hello ..., on ...."],
+		["marigolds grow, Marigold_2 too", "marigolds grow, ..._2 too"],
+		["al /root/Main user://logs/game.log localhost", "al /root/Main user://logs/game.log localhost"],
+		["Jörg met Jörgen and Jörgö", "... met Jörgen and Jörgö"],
+		["open D:\\Profiles\\Mari Gold\\save.dat", "open ...\\save.dat"],
+		["open d:/profiles/mari gold/save.dat", "open .../save.dat"],
+		["{\"p\":\"D:\\\\Profiles\\\\Mari Gold\\\\x\"}", "{\"p\":\"...\\\\x\"}"],
+		["D:/Profiles/Marigolden/x", "D:/Profiles/Marigolden/x"],
+		["game --password hunter2 --level 3", "game --password ... --level 3"],
+		["game --token abc -secret def", "game --token ... -secret ..."],
+		["--api-key 'a b' --auth_token \"c d\"", "--api-key ... --auth_token ..."],
+		["[\"--token\", \"abc\", \"--fullscreen\"]", "[\"--token\", ..., \"--fullscreen\"]"],
+		["--password=hunter2", "--password=..."],
+		["--token --fullscreen", "--token --fullscreen"],
+		["--keyboard fr --monkey 2", "--keyboard fr --monkey 2"],
+		["Unexpected token - password reset failed", "Unexpected token - password reset failed"],
+		["cpu: 9, userId: 5, door 3", "cpu: 9, userId: 5, door 3"],
+	]:
+		var got: String = text.clean_names(pair[0], homes, names)
+		_check(got == pair[1], "names: %s became %s" % [pair[0], got])
+	var form: String = text.clean("started with --password hunter2 --level 3 by al\nopen /root/Main", homes, names)
+	_check(form == "started with --password ... --level 3 by al\nopen /root/Main", "names: the form sends %s" % form)
+	var g: Node = load("res://addons/blazium_games/blazium_games.gd").new()
+	_check(g._bug_log("game --password hunter2\nsteam 76561190000000001") == "game --password ...\nsteam <steam_id>", "names: report_bug cleans the log of the game")
+	g.free()

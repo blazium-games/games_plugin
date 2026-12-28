@@ -923,6 +923,7 @@ func sign_in_with_steam_ticket(ticket: String) -> void:
 ## Files an in-game bug. Uses the Steam session when one is stored, then the Blazium login, and sends a
 ## guest report when nobody is signed in (that needs a build ID the service knows). Empty fields are
 ## filled in for the game. A report the service could not take is kept and sent again later.
+## log_text loses the names of the user and the computer, and the values of start options such as --password.
 func report_bug(message: String, client_version: String = "", os_name: String = "", arch: String = "", log_text: String = "", screenshot_path: String = "", build_id: String = "") -> void:
 	var web := OS.get_name() == "Web"
 	var token := steam_token if steam_token != "" else jwt
@@ -1045,7 +1046,8 @@ func _bug_owner() -> String:
 
 ## The service keeps 512 KiB. The end of a log is what explains a bug, so the start is cut.
 func _bug_log(text: String) -> String:
-	text = _redact_log(text)
+	var log_rules := preload("blazium_log_text.gd")
+	text = _redact_log(log_rules.clean_names(text, log_rules.home(), log_rules.people()))
 	var bytes := text.to_utf8_buffer()
 	if bytes.size() <= MAX_BUG_LOG_BYTES:
 		return text
