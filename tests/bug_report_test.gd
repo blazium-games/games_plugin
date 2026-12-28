@@ -216,6 +216,13 @@ func _held_for_a_school() -> void:
 	var key := str(conn.req.headers.get("idempotency-key"))
 	_respond(conn, 503, "{}")
 	await _until(func(): return seen.size() == 1)
+	var old := "0123456789abcdef0123456789abcdef"
+	var row: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(g._bug_file(key)))
+	row["time"] = Time.get_unix_time_from_system() - 7 * 24 * 60 * 60 - 60
+	var file := FileAccess.open(g._bug_file(old), FileAccess.WRITE)
+	file.store_string(JSON.stringify(row))
+	file.close()
+	_check(g._saved_bugs().size() == 2, "school: a young and an old report wait")
 	g.free()
 	g = Probe.new()
 	g.api_base = _base
@@ -225,7 +232,7 @@ func _held_for_a_school() -> void:
 	root.add_child(g)
 	seen = _watch(g)
 	await process_frame
-	_check(g._bug_sending.is_empty() and g._saved_bugs() == [key], "school: the start sends nothing")
+	_check(g._bug_sending.is_empty() and g._saved_bugs() == [key], "school: the start sends nothing and deletes what is too old")
 	g.logged_in.emit("")
 	g.steam_signed_in.emit("", "")
 	_check(g._bug_sending.is_empty(), "school: a sign-in sends nothing")
@@ -237,14 +244,25 @@ func _held_for_a_school() -> void:
 	_check(g._bug_sending.is_empty() and g._saved_bugs() == [key], "school: a report that arrived takes nothing with it")
 	g._process(1.1)
 	_check(g._bug_sending.is_empty(), "school: still waiting")
+	g.report_bug("no connection in school")
+	conn = await _wait_request("/public/bugs")
+	var second := str(conn.req.headers.get("idempotency-key"))
+	_respond(conn, 503, '{"error":{"message":"try later"}}')
+	await _until(func(): return seen.size() == 2)
+	_check(seen[1] == "failed:try later" and g._saved_bugs() == [key], "school: a new report that cannot be sent is not kept, and the player is told: %s" % [seen])
+	g.report_bug("no connection in school")
+	conn = await _wait_request("/public/bugs")
+	_check(conn != null and str(conn.req.headers.get("idempotency-key")) == second, "school: another try is the same report")
+	_respond(conn, 422, '{"error":{"message":"no"}}')
+	await _until(func(): return seen.size() == 3)
 	g.school.restricted = false
 	g._process(1.1)
 	conn = await _wait_request("/public/bugs")
 	_check(conn != null and str(conn.req.headers.get("idempotency-key")) == key, "school: sent afterwards with the same key")
 	_respond(conn, 201, '{"data":{"bug_uid":"bug-6"}}')
-	await _until(func(): return seen.size() == 2)
+	await _until(func(): return seen.size() == 4)
 	g._process(1.1)
-	_check(seen == ["sent:bug-5", "sent:bug-6"] and g._saved_bugs().is_empty() and g._bug_sending.is_empty(), "school: sent once: %s" % [seen])
+	_check(seen == ["sent:bug-5", "failed:try later", "failed:no", "sent:bug-6"] and g._saved_bugs().is_empty() and g._bug_sending.is_empty(), "school: sent once: %s" % [seen])
 	g.free()
 
 func _form() -> void:
