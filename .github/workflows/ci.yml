@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Addon check
+        run: |
+          set -euo pipefail
+          test -f addons/blazium_games/plugin.cfg
+          if grep -R -n -E 'games_sdk|GDExtension|\.dll|LoginClient|ScriptedLobbyClient' addons; then
+            echo "addon check failed"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          failed = False
+          for path in pathlib.Path("addons").rglob("*.gd"):
+              names = re.findall(r"(?m)^signal\s+([A-Za-z_][A-Za-z0-9_]*)", path.read_text(encoding="utf-8"))
+              seen = {}
+              for name in names:
+                  seen[name] = seen.get(name, 0) + 1
+              dups = [name for name, count in seen.items() if count > 1]
+              if dups:
+                  print(f"{path}: duplicate signal {', '.join(dups)}")
+                  failed = True
+          if failed:
+              sys.exit(1)
+          PY
+      - name: Lobby contract
+        run: python tests/lobby_contract_test.py
+      - name: Scripted API contract
+        run: python tests/sapi_contract_test.py
+      - name: Web bridge service contract
+        run: python tests/service_contract_test.py
+      - name: Analytics contract and Godot 4.1 compatibility
+        run: python tests/analytics_contract_test.py
+      - name: Native class name on Blazium Engine
+        run: python tests/class_name_contract_test.py
+      - name: Remote config contract
+        run: python tests/remote_config_contract_test.py
+      - name: No local paths or library source
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          roots = [pathlib.Path("addons"), pathlib.Path("docs"), pathlib.Path("tests"), pathlib.Path("README.md")]
+          banned_names = {"session.cpp", "ipc_client.cpp", "ipc_client.hpp", "exports.cpp", "blaze.cpp", "blaze.hpp"}
+          needles = ("blazium_ecosystem", "C:\\Users", "C:/Users/", "D:\\projects", "/Users/")
+          failed = False
+          files = []
+          for root in roots:
+              if root.is_file():
+                  files.append(root)
+              elif root.is_dir():
+                  files.extend(path for path in root.rglob("*") if path.is_file())
+          for path in files:
+              if path.name in banned_names:
+                  print(f"library source name: {path}")
+                  failed = True
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for needle in needles:
+                  if needle in text:
+                      print(f"local path in {path}")
+                      failed = True
+                      break
+          if failed:
+              sys.exit(1)
+          PY
+
+  official-godot:
+    name: Metrics in the official Godot
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GODOT: Godot_v4.8-stable_linux.x86_64
+      # From SHA512-SUMS.txt of the 4.8-stable release.
+      GODOT_SHA512: 3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Godot and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/4.8-stable/${GODOT}.zip"
+          echo "${GODOT_SHA512}  godot.zip" | sha512sum -c -
+          unzip -q godot.zip
+      - name: Metrics
+        run: python3 tests/metrics_engine_test.py "$RUNNER_TEMP/$GODOT"
+      - name: Warning when the player was not asked
+        run: python3 tests/consent_warning_test.py "$RUNNER_TEMP/$GODOT"
+      - name: Tests in the engine, without a way to the internet
+        run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$RUNNER_TEMP/$GODOT"
+
+  older-godot:
+    name: Tests in Godot ${{ matrix.godot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # From SHA512-SUMS.txt of each release.
+          - godot: 4.1.4
+            sha512: 147e2fb288cb914227396ca824dd4b9b3c5a927023ed04493f3abf2864411f1de514670e9f42e3efa4d911e24cf14b731482bfcd9aed8311febd04aee2d47d74
+          - godot: 4.2.2
+            sha512: 4c0294f437b97cf14f848d921ed028cb6e100ebbfcf6480f2d50292d001221cf29cda73f0a96a8c0e80b145b65cdbf7e422252dbbe17e79d883753e500306276
+          - godot: "4.3"
+            sha512: fd52bb4ba8acc30ca5accd1c566d470ad7282f891ccc0995dfafabcf92bcf76280ce182bf9d80ebd885f3ed2165d01e1fc3f2928436b15498dfbd98656c2a45a
+    env:
+      GODOT: Godot_v${{ matrix.godot }}-stable_linux.x86_64
+      GODOT_SHA512: ${{ matrix.sha512 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Godot and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/${{ matrix.godot }}-stable/${GODOT}.zip"
+          echo "${GODOT_SHA512}  godot.zip" | sha512sum -c -
+          unzip -q godot.zip
+      - name: Tests in the engine, without a way to the internet
+        run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$RUNNER_TEMP/$GODOT"
+
+  blazium-engine:
+    name: Consent window of Blazium Engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ENGINE: BlaziumEditor_v0.9.149_linux.x86_64
+      ENGINE_SHA256: bbdf94932ebb3d6ecf7f303a980ab891e8772711380a2d9d1d192914f2374fb1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Blazium Engine and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o engine.zip "https://github.com/blazium-games/blazium/releases/download/v0.9.149/${ENGINE}.zip"
+          echo "${ENGINE_SHA256}  engine.zip" | sha256sum -c -
+          unzip -q engine.zip -d engine
+          chmod +x "$(find engine -type f -iname 'Blazium*' | head -1)"
+      - name: A no in the engine's window stops the addon
+        run: python3 tests/engine_consent_test.py "$(find "$RUNNER_TEMP/engine" -type f -iname 'Blazium*' | head -1)"
+
+  blazium-tests:
+    name: Tests in Blazium Engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ENGINE: BlaziumEditor_v0.9.182_linux.x86_64
+      ENGINE_SHA256: 532fb4d40c49711d9f7c2bd621276fca8093a6d3760256a7c580909044ba2994
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Get Blazium Engine and check it
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o engine.zip "https://github.com/blazium-games/blazium/releases/download/v0.9.182/${ENGINE}.zip"
+          echo "${ENGINE_SHA256}  engine.zip" | sha256sum -c -
+          unzip -q engine.zip -d engine
+          chmod +x "$(find engine -type f -iname 'Blazium*' | head -1)"
+      - name: Tests in the engine, without a way to the internet
+        run: sudo unshare --net sh -c 'ip link set lo up && exec python3 tests/run_engine_tests.py "$1"' sh "$(find "$RUNNER_TEMP/engine" -type f -iname 'Blazium*' | head -1)"
