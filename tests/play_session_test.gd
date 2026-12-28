@@ -57,6 +57,7 @@ func _main() -> void:
 	_server.listen(0, "127.0.0.1")
 	_port = _server.get_local_port()
 	_window()
+	_crash_words()
 	await _older_yes()
 	await _yes_in_the_window()
 	await _signs_of_life()
@@ -84,7 +85,7 @@ func _window() -> void:
 	_check(paused and form.visible and form._toggles["crashes"].has_focus(), "the game is paused and the first choice has the focus")
 	_check(form._toggles.values().all(func(t): return not t.button_pressed), "nothing is ticked before the player does it")
 	var words := form.find_children("*", "Label", true, false).map(func(l): return l.text)
-	_check(Form.TEXTS.values().all(func(t): return t[1] in words) and form.title_text in words and form.intro_text in words, "shows every text")
+	_check(Form.texts(g.get_crash_reporter()).values().all(func(t): return t[1] in words) and form.title_text in words and form.intro_text in words, "shows every text")
 	form._save_ticked()
 	_check(got.size() == 1 and g.is_consent_set() and not g.has_consent("usage") and not g.is_play_session_agreed(), "saved without a tick is a no")
 	_check(not paused and not form.is_open() and not form.should_ask(g), "the game goes on, and it does not ask again")
@@ -122,6 +123,79 @@ func _window() -> void:
 	root.add_child(editor)
 	_check(editor.is_play_session_agreed() != OS.has_feature("editor"), "no record in the editor")
 	editor.free()
+
+class FakeExtension:
+	extends Object
+	var reloads := 0
+	func reload_consent() -> void:
+		reloads += 1
+
+class ReporterGames:
+	extends PlayerGames
+	static var reporter := ""
+	func get_crash_reporter() -> String:
+		return reporter
+
+func _reporter_games() -> ReporterGames:
+	var g := ReporterGames.new()
+	g.game_uid = GAME_UID
+	g.auto_refresh_config = false
+	root.add_child(g)
+	return g
+
+## A yes to words without a crash dump must not start a crash reporter that sends one.
+func _crash_words() -> void:
+	print("-- the words fit what sends crashes")
+	_clean_user_files()
+	var plain: String = Form.texts("")["crashes"][1]
+	_check(not plain.contains("dump") and not plain.contains("log") and not plain.contains("graphics"), "plain Godot promises no dump, log or graphics card")
+	_check(not Form.texts("extension")["crashes"][1].contains("language") and Form.texts("extension")["errors"] == Form.texts("")["errors"], "the extension names only what it sends")
+	_check(Form.texts("engine")["errors"][1] != Form.texts("")["errors"][1] and Form.TEXTS["crashes"][1] == plain, "the engine has its own words")
+	var fake := FakeExtension.new()
+	var had_extension := Engine.has_singleton("BlaziumCrash")
+	if not had_extension:
+		Engine.register_singleton("BlaziumCrash", fake)
+	ReporterGames.reporter = ""
+	var g := _reporter_games()
+	_answer(g, {"crashes": true, "errors": true})
+	var form := Form.new()
+	_check(g.has_consent("crashes") and not form.should_ask(g), "a yes without a crash reporter")
+	g.free()
+	g = _reporter_games()
+	_check(g.has_consent("crashes") and not form.should_ask(g), "it counts after a restart")
+	g.free()
+	ReporterGames.reporter = "extension"
+	g = _reporter_games()
+	_check(not g.has_consent("crashes") and g.has_consent("errors") and form.should_ask(g), "the extension came later: no crash report before the new answer")
+	_check(had_extension or fake.reloads == 1, "the extension reads the answer again")
+	_answer(g, {"crashes": true, "errors": true})
+	_check(g.has_consent("crashes") and not form.should_ask(g), "the new yes counts")
+	g.free()
+	g = _reporter_games()
+	_check(g.has_consent("crashes") and not form.should_ask(g), "and stays")
+	g.free()
+	print("-- a no stays a no when the extension comes later")
+	for from_code in [false, true]:
+		_clean_user_files()
+		ReporterGames.reporter = ""
+		g = _reporter_games()
+		_answer(g, {"crashes": from_code, "errors": true})
+		if from_code: # A yes to the short words, and the no came after the extension took it back.
+			g.free()
+			ReporterGames.reporter = "extension"
+			g = _reporter_games()
+			_check(form.should_ask(g), "the short yes is open")
+			g.set_consent({"crashes": false})
+		g.free()
+		ReporterGames.reporter = "extension"
+		g = _reporter_games()
+		_check(not g.has_consent("crashes") and not g.is_crash_answer_too_short() and not form.should_ask(g), "not asked again after a no, from code: %s" % from_code)
+		g.free()
+	ReporterGames.reporter = ""
+	if not had_extension:
+		Engine.unregister_singleton("BlaziumCrash")
+	fake.free()
+	form.free()
 
 func _older_yes() -> void:
 	print("-- a yes without the window")
