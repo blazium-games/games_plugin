@@ -2,6 +2,8 @@
 
 Godot 4.1+ addon for [Blazium Games](https://blazium.games), a game publishing platform operated by Divine Games, Inc. It handles sign-in, lobbies, peer connections, Steam sign-in, bug reports, ownership, achievements, stats, persistent analytics and sessions, presence, patch notices, item transfer, and server progress. It does not ship the native library.
 
+For reports of native crashes, add the [native extension](https://github.com/blazium-games/games_godot) beside this addon. It does not replace the addon. For a new project, its `blazium_games_godot-<version>.zip` has both.
+
 ## Install
 
 Download `blazium_games-<version>.zip` from [Releases](https://github.com/blazium-games/games_plugin/releases), or copy `addons/blazium_games` from this repository. Enable the plugin and set the project setting `blazium/game/game_uid` to the project id. Works on stock Godot 4.1 and newer, as well as Blazium Engine. Godot 4.1 and 4.2 need addon 1.13.0 or newer. There, a sign-in is not kept between runs (see [Player sign-in outside the launcher](#player-sign-in-outside-the-launcher)).
@@ -78,7 +80,7 @@ Turn on `blazium/errors/report` in the project settings, or set `report_errors =
   - **Debug exports** report every script error, such as a wrong index or a call on `null`.
   - **Release exports** report `push_error()` and errors the engine prints while a script runs. The engine leaves out the checks for the other script errors there, so they cannot be counted. Turn on `debug/settings/gdscript/always_track_call_stacks`, because without it release exports have no call stack and the entry is dropped.
 - **Unclean exits** (every version): a run that crashed, was ended from outside or lost power is counted at the next start, with its last scene and build. There is no stack.
-- **Not captured:** the stack of a native crash. These reports never name the player, the installation or the play session.
+- **Not captured:** the stack of a native crash. For that, add the [native extension](https://github.com/blazium-games/games_godot) (Godot 4.1 to 4.8). These reports never name the player, the installation or the play session.
 - **Consent:** script errors follow `errors`, unclean exits follow `crashes`. The text of an error is sent only after the player accepted `errors` with `set_consent()`. A no deletes what waits on the device for that choice.
 - **Sending:** once a minute to `POST /api/v1/public/errors`. A batch keeps its id until the service answered, also after a restart, so it counts once.
 - It does nothing in the editor, in the browser player (the page asks the player itself), and with the script error collection of Blazium Engine.
