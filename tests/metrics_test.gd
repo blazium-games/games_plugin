@@ -197,6 +197,11 @@ func _initialize() -> void:
 		if received.size() > before:
 			break
 	_check(received.size() > before and received[received.size() - 1]["body"]["windows"].size() == 3 and not received[received.size() - 1]["body"].has("install_id"), "sent by the plugin node")
+	# The consent window names what is sent. A new key here needs new words there.
+	var sent: Dictionary = received[received.size() - 1]["body"]
+	var known := ["editor", "debug_build", "editor_test", "os", "arch", "channel", "game_uid", "build_id", "windows"]
+	_check(sent.keys().all(func(key): return key in known), "nothing about the computer but its system: %s" % [sent.keys()])
+	_check(sent["windows"][0].keys().all(func(key): return key in ["id", "session_id", "name", "type", "unit", "scene", "attributes", "start", "end", "count", "sum", "min", "max", "buckets"]), "a window holds only the measurement: %s" % [sent["windows"][0].keys()])
 	var second: Node = Games.new()
 	second.game_uid = GAME
 	second.auto_refresh_config = false

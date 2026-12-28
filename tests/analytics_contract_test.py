@@ -110,7 +110,7 @@ for words in (
     "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: processor, graphics card and driver. Also report when the game did not close properly.",
     "After a crash or a freeze, send the crash dump, cleaned log lines and details about your computer: language, window size and whether the window was in front, processor, graphics card and driver. Also report when the game did not close properly.",
     "Send script error reports with the recent scene. They can include the same details about your computer.",
-    "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session.",
+    "Send summaries of what the game measures, such as loading times or frame rate, with the scene, the time, your system, the build of the game and a random number for this run, to help find slowdowns. If you also allow usage and launch health, the summaries carry the random ID of this installation.",
     "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page.",
 ):
     assert f'"{words}"' in form, f"changed text in the consent window: {words}"
