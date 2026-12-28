@@ -21,11 +21,12 @@ signal cancelled
 const AnalyticsHelper := preload("res://addons/blazium_games/blazium_analytics.gd")
 
 ## The approved words. When one covers more than before, raise AnalyticsHelper.WINDOW_TEXT together with
-## the engine. What a crash report holds depends on who makes it, see texts().
+## the engine. What a crash report holds depends on who makes it, see texts(). A yes to "performance" in this
+## window is only for blazium_metrics.gd: Blazium Engine takes that answer from its own window alone.
 const TEXTS := {
 	"crashes": ["Crash reports", "If the game crashed or did not close properly, report it with the last scene, the time, your system and the versions of the game and the engine."],
 	"errors": ["Script errors", "Send script errors: the error text, where in the game's code it happened, the scene, how often and when, your system and the versions of the game and the engine."],
-	"performance": ["Performance metrics", "Send summaries of frame rate, memory and other measurements of the game, with your graphics card family and driver version, to help find slowdowns. If you also allow play sessions, the measurements carry the number of the play session."],
+	"performance": ["Performance metrics", "Send summaries of what the game measures, such as loading times or frame rate, with the scene, the time, your system, the build of the game and a random number for this run, to help find slowdowns. If you also allow usage and launch health, the summaries carry the random ID of this installation."],
 	"usage": ["Usage & launch health", "Send play sessions, launch health, and gameplay events with a random ID for this installation. Crash reports you send get the same ID, so a crash can be matched to its play session. If you are signed in, the game can also count your launch for its store page."],
 }
 ## With the crash reporter of the Blazium Games extension for Godot (BlaziumCrash).

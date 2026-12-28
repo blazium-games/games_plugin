@@ -151,6 +151,7 @@ func _crash_words() -> void:
 	_check(not plain.contains("dump") and not plain.contains("log") and not plain.contains("graphics"), "plain Godot promises no dump, log or graphics card")
 	_check(not Form.texts("extension")["crashes"][1].contains("language") and Form.texts("extension")["errors"] == Form.texts("")["errors"], "the extension names only what it sends")
 	_check(Form.texts("engine")["errors"][1] != Form.texts("")["errors"][1] and Form.TEXTS["crashes"][1] == plain, "the engine has its own words")
+	_check(["", "extension", "engine"].all(func(by): return Form.texts(by)["performance"] == Form.TEXTS["performance"]) and not Form.TEXTS["performance"][1].contains("graphics"), "the measurements name no graphics card, because none is sent")
 	var fake := FakeExtension.new()
 	var had_extension := Engine.has_singleton("BlaziumCrash")
 	if not had_extension:

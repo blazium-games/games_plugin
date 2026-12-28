@@ -111,9 +111,11 @@ $BlaziumGames.distribution("level_load_time", 840, "ms")
 ```gdscript
 var reply: Dictionary = await $BlaziumGames.request_scoped_token("lobby")
 if reply.ok:
-    lobby.create_lobby(reply.token, "")  # "" is the lobby type set for your game. A lobby token works for create, join and read only. A browser build cannot create or join a lobby yet: lobby_failed says so
+    lobby.create_lobby(reply.token, "")  # "" is the lobby type set for your game. A lobby token works for create, join and read only.
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
+
+In a browser, `create_lobby` and `join_lobby` go through the page that runs your game, and the same signals report the result. The page uses its own sign-in, so the first argument is not used. The player must be signed in: a guest gets `lobby_failed`. The lobby always has the type set for your game. A create or join that still waits ends without a signal when the game calls `leave_lobby` or another player signs in, so do not only `await lobby.lobby_created`. When your lobby script sets a player's presence, a browser game passes it on with one Scripted API call each time.
 
 A token lasts minutes, is cached until a minute before it ends, and is dropped on sign-in and on a 401. A `server` token is the exception: your dedicated server accepts it once, so each `request_scoped_token("server")` returns a new one (up to 1.12.1 the same one came back). Ask right before the player joins, at most 30 times a minute. Up to 1.12.3 a signed-in player outside the browser got no token at all, because the addon did not read the answer of the service: update to 1.12.4. Never log or save one.
 
@@ -133,7 +135,7 @@ blazium.report_bug("The door on level 3 does not open", "", "", "", log_text, "u
 - From the log text that you pass, the addon removes the names of the user and the computer, the user's home folder, and the values of start options such as `--password` before it sends or stores it. Only whole words are removed. A name of two letters is removed only in the same capitals, and a name of one letter stays. So do `root`, `user` and `localhost`. Leave other personal data out of the text yourself.
 - `bug_reported(bug_uid)` means the service stored it, `bug_report_failed(message)` means it did not.
 - `bug_report_incomplete(part, reason)` means the `screenshot` or the start of the `log` was left out. The rest is still sent. A picture must be a PNG, JPEG or WebP in the user folder: up to 32 MiB for a signed-in player, 2 MiB for a guest or in the browser.
-- When the service cannot be reached, the report waits in `user://blazium_bug_reports` and `bug_report_saved(report_id)` fires instead of `bug_report_failed`. It holds up to five reports for seven days and sends them at the next start, sign-in or successful report. A player's report is only sent for that player, and the service keeps one ticket however often it is tried. `clear_saved_bug_reports()` deletes them. In the browser nothing is kept.
+- When the service cannot be reached, the report waits in `user://blazium_bug_reports` and `bug_report_saved(report_id)` fires instead of `bug_report_failed`. It holds up to five reports for seven days and sends them at the next start, sign-in or successful report. While Blazium Engine runs for a school or a child, they wait until that ends, but no longer than the seven days. A new report that cannot be sent is not kept then, and `bug_report_failed` fires. A player's report is only sent for that player, and the service keeps one ticket however often it is tried. `clear_saved_bug_reports()` deletes them. In the browser nothing is kept.
 - After `bug_report_failed`, call `report_bug` again with the same text to try once more. From 1.8.1 on that is the same report, so it can never become two tickets.
 - If the player agreed to usage events with `set_consent()`, the report names the current play session (from 1.8.1 on). The ticket then links to the crashes of that session. Without that yes it is left out.
 
