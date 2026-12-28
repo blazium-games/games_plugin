@@ -205,7 +205,7 @@ func _send(req: Dictionary, attempt: int) -> void:
 			_retry(req, attempt, _header(reply_headers, "retry-after").to_float())
 			return
 		var text := raw.get_string_from_utf8()
-		var parsed = JSON.parse_string(text) if text != "" else null
+		var parsed = GamesScript.read_json(raw)
 		if code >= 200 and code < 300:
 			call_completed.emit(logic, code, parsed if parsed != null else text, request_id)
 			return
@@ -214,6 +214,8 @@ func _send(req: Dictionary, attempt: int) -> void:
 		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("error")) == TYPE_DICTIONARY:
 			key = str(parsed["error"].get("key", key))
 			message = str(parsed["error"].get("message", message))
+		elif text != "" and parsed == null:
+			message = "the answer (HTTP %d) was not from the Scripted API" % code
 		call_failed.emit(logic, code, key, message, request_id)
 	)
 	var err := http.request(str(req["url"]), headers, int(req["verb"]), str(req["body"]))

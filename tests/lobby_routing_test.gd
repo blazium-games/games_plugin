@@ -23,6 +23,8 @@ func _init() -> void:
 	lobby.action_refused.connect(func(a, c, m): seen.append(["refused", a, c, m]))
 	lobby.lobby_data_received.connect(func(d): seen.append(["data", d]))
 	lobby.lobby_created.connect(func(id): seen.append(["created", id]))
+	var seats: Array = []
+	lobby.seated.connect(func(peers): seats.append(peers))
 	lobby.lobby_failed.connect(func(m): seen.append(["failed", m]))
 	lobby.peer_joined.connect(func(id): seen.append(["peer_joined", id]))
 
@@ -39,6 +41,9 @@ func _init() -> void:
 	lobby._on_message({"v": 1, "id": "2", "ok": true, "payload": {"lobby_id": "L1", "peers": ["peer-a"]}})
 	_check(lobby.current_lobby_id() == "L1", "create sets the lobby id")
 	_check(seen.size() == 1 and seen[0] == ["created", "L1"], "create emits lobby_created: %s" % [seen])
+	# The server sends a notice after its reply. It is the same lobby.
+	lobby._on_message({"v": 1, "id": "notif_1", "op": "lobby_created", "payload": {"lobby_id": "L1", "name": "Lobby L1"}})
+	_check(seen.size() == 1 and seats == [["peer-a"]], "the notice for the same lobby is not a second one: %s %s" % [seen, seats])
 	seen.clear()
 
 	# Replies go to the request that asked.

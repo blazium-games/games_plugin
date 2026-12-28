@@ -109,7 +109,7 @@ $BlaziumGames.distribution("level_load_time", 840, "ms")
 ```gdscript
 var reply: Dictionary = await $BlaziumGames.request_scoped_token("lobby")
 if reply.ok:
-    lobby.create_lobby(reply.token, "public")  # a lobby token works for create, join and read only
+    lobby.create_lobby(reply.token, "")  # "" is the lobby type set for your game. A lobby token works for create, join and read only
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
 

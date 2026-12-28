@@ -873,7 +873,7 @@ func _tick_playtime(delta: float) -> void:
 		return
 	http.request_completed.connect(_bind_reply(http, func(result: int, code: int, _headers: PackedStringArray, raw: PackedByteArray) -> void:
 		_note_http(code, token)
-		var parsed = JSON.parse_string(raw.get_string_from_utf8())
+		var parsed = read_json(raw)
 		var body = parsed
 		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("data", null)) == TYPE_DICTIONARY:
 			body = parsed["data"]
@@ -1943,7 +1943,7 @@ func _request_config(explicit_build_id: String, token: String = "", asked: bool 
 			return
 		if code < 200 or code >= 300:
 			return
-		var parsed = JSON.parse_string(raw.get_string_from_utf8())
+		var parsed = read_json(raw)
 		if typeof(parsed) != TYPE_DICTIONARY:
 			return
 		if not asked and RemoteConfigHelper.names_groups(parsed) and _may_ask_for_group():
@@ -3161,7 +3161,7 @@ func flush_standard_events(keepalive: bool = false) -> void:
 			var why := "The service could not be reached."
 			if result == HTTPRequest.RESULT_SUCCESS:
 				why = "The service answered %d." % code
-				var refusal = JSON.parse_string(raw.get_string_from_utf8())
+				var refusal = read_json(raw)
 				if typeof(refusal) == TYPE_DICTIONARY and typeof(refusal.get("error")) == TYPE_DICTIONARY and str(refusal["error"].get("message", "")) != "":
 					why = str(refusal["error"]["message"])
 			push_warning("[Blazium test] %s: not sent. %s" % [str(batch[0].get("event", "")), why])
@@ -3400,7 +3400,7 @@ func request_scoped_token(audience: String) -> Dictionary:
 	if result.size() < 4 or int(result[0]) != HTTPRequest.RESULT_SUCCESS:
 		return _token_failure("service_unavailable", "the token service could not be reached")
 	var code: int = result[1]
-	var parsed = JSON.parse_string((result[3] as PackedByteArray).get_string_from_utf8())
+	var parsed = read_json(result[3])
 	if code == 401 and play_session:
 		# A browser game has no login; the play origin's cookie is the session this refusal ends.
 		_session_over()
@@ -3475,8 +3475,13 @@ func _session_over() -> void:
 	_session_expired_sent = true
 	session_expired.emit()
 
+## The JSON in an answer, or null. JSON.parse_string logs "Parse JSON failed" when a proxy answers with a web page.
+static func read_json(raw: PackedByteArray) -> Variant:
+	var parser := JSON.new()
+	return parser.data if parser.parse(raw.get_string_from_utf8()) == OK else null
+
 func _data(raw: PackedByteArray) -> Variant:
-	var parsed = JSON.parse_string(raw.get_string_from_utf8())
+	var parsed = read_json(raw)
 	if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("data", null)) == TYPE_DICTIONARY:
 		return parsed["data"]
 	return parsed
