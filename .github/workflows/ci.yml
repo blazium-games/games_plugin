@@ -170,8 +170,8 @@ jobs:
     permissions:
       contents: read
     env:
-      ENGINE: BlaziumEditor_v0.9.193_linux.x86_64
-      ENGINE_SHA256: e2b32496a0fa2b6f82115b075e928553d7484878e00a9a6da0fbeb82e9960c8e
+      ENGINE: BlaziumEditor_v0.9.198_linux.x86_64
+      ENGINE_SHA256: 14cca612122cffe41d5570ce496f6593e9815fea2f7f3cc9ba06790ac86d2911
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -180,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o engine.zip "https://github.com/blazium-games/blazium/releases/download/v0.9.193/${ENGINE}.zip"
+          curl -fsSL --retry 3 -o engine.zip "https://github.com/blazium-games/blazium/releases/download/v0.9.198/${ENGINE}.zip"
           echo "${ENGINE_SHA256}  engine.zip" | sha256sum -c -
           unzip -q engine.zip -d engine
           chmod +x "$(find engine -type f -iname 'Blazium*' | head -1)"
