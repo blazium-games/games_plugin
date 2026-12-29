@@ -115,6 +115,8 @@ if reply.ok:
 $BlaziumSapi.invoke("score_submit", {"score": 10})
 ```
 
+When the server refuses `send_chat` with `CHAT_REJECTED`, `BlaziumLobby` emits `chat_rejected(code, message)`. The player stays in the lobby. For compatibility, `lobby_failed(message)` follows with the same text. Show the refusal once. Only show a failed join while waiting for a join. This applies to the addon on its own and to the copy bundled with the Godot extension.
+
 In a browser, `create_lobby` and `join_lobby` go through the page that runs your game, and the same signals report the result. There is nothing to set up for that since 1.16.0: the addon makes the node that talks to the page itself, once for the whole game. In 1.15.0 and older, every call to the page needs the autoload described below. The page uses its own sign-in, so the first argument is not used. The player must be signed in: a guest gets `lobby_failed`. The lobby always has the type set for your game. A create or join that still waits ends without a signal when the game calls `leave_lobby` or another player signs in, so do not only `await lobby.lobby_created`. When your lobby script sets a player's presence, a browser game passes it on with one Scripted API call each time.
 
 **When you update a browser game that has no `BlaziumBridge` autoload to 1.16.0:** calls that ended in `NO_HOST` before now reach the page. If your game makes them, check that you want what they do:
